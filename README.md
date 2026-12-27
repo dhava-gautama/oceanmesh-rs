@@ -1,6 +1,7 @@
 # oceanmesh-rs
 
 [![CI](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/oceanmesh-rs.svg)](https://pypi.org/project/oceanmesh-rs/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/LICENSE)
 [![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/rust-toolchain.toml)
 [![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/pyproject.toml)
@@ -72,9 +73,16 @@ mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary node i
 
 ## Installation
 
-**Current status:** `oceanmesh-rs` is **not yet published on PyPI**; the PyPI release is planned as **v0.1.0**.
+Install from PyPI (prebuilt wheels for Linux manylinux x86_64/aarch64, macOS x86_64/arm64, and Windows x64; Python 3.10–3.13):
 
-Install from GitHub source (requires Rust 1.85+ and Python 3.10–3.13):
+```bash
+pip install oceanmesh-rs
+
+# with geospatial, NetCDF/UGRID, and plotting extras:
+pip install "oceanmesh-rs[geo,plot]"
+```
+
+Source install from GitHub (requires Rust 1.85+ and Python 3.10–3.13):
 
 ```bash
 pip install "git+https://github.com/dhava-gautama/oceanmesh-rs.git"
@@ -94,15 +102,6 @@ maturin develop --release
 # optional dev + geospatial extras:
 pip install -e ".[dev]"
 ```
-
-*Coming with v0.1.0 (not yet published on PyPI):*
-
-```bash
-pip install oceanmesh-rs                    # planned PyPI install
-pip install "oceanmesh-rs[geo,plot]"        # planned PyPI install with geospatial + plotting extras
-```
-
-Prebuilt wheel workflows cover Linux (manylinux), macOS (arm64 and x86_64), and Windows x64 for Python 3.10–3.13.
 
 ## Quickstart
 
