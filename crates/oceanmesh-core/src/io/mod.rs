@@ -1,5 +1,6 @@
 //! Native ocean-model mesh I/O: ADCIRC fort.14, SCHISM .gr3, SMS .2dm,
-//! Gmsh 2.2 ASCII, and SWAN open-boundary export.
+//! Gmsh 2.2 ASCII, SWAN open-boundary export, FVCOM, MIKE 21, Triangle
+//! `.node`/`.ele`, and WAVEWATCH III open-boundary files.
 
 use std::fs;
 use std::path::Path;
@@ -9,10 +10,14 @@ use crate::error::{MeshError, Result};
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
 pub mod fort14;
+pub mod fvcom;
 pub mod gmsh;
 pub mod gr3;
+pub mod mike21;
 pub mod swan;
+pub mod triangle;
 pub mod twodm;
+pub mod ww3;
 
 /// Supported mesh file formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +27,10 @@ pub enum MeshFormat {
     TwoDm,
     Gmsh,
     Swan,
+    Fvcom,
+    Mike21,
+    Triangle,
+    Ww3Obc,
 }
 
 impl FromStr for MeshFormat {
@@ -34,6 +43,10 @@ impl FromStr for MeshFormat {
             "2dm" | "sms" => Ok(MeshFormat::TwoDm),
             "msh" | "gmsh" => Ok(MeshFormat::Gmsh),
             "swan" | "bnd" | "swan_bnd" => Ok(MeshFormat::Swan),
+            "fvcom" => Ok(MeshFormat::Fvcom),
+            "mike21" | "mike" | "mesh" => Ok(MeshFormat::Mike21),
+            "triangle" | "tri" | "node" | "ele" => Ok(MeshFormat::Triangle),
+            "ww3obc" | "ww3-obc" | "ww3_obc" | "obc" | "ugobc" => Ok(MeshFormat::Ww3Obc),
             other => Err(MeshError::InvalidInput(format!(
                 "unknown mesh format '{other}'"
             ))),
@@ -51,6 +64,9 @@ impl MeshFormat {
         if name.contains("fort.14") || name.ends_with(".14") {
             return Ok(MeshFormat::Fort14);
         }
+        if name.ends_with("_grd.dat") || name.ends_with("_dep.dat") || name.ends_with("_obc.dat") {
+            return Ok(MeshFormat::Fvcom);
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -61,6 +77,9 @@ impl MeshFormat {
             "2dm" => Ok(MeshFormat::TwoDm),
             "msh" => Ok(MeshFormat::Gmsh),
             "bnd" | "swan" => Ok(MeshFormat::Swan),
+            "mesh" => Ok(MeshFormat::Mike21),
+            "node" | "ele" => Ok(MeshFormat::Triangle),
+            "obc" => Ok(MeshFormat::Ww3Obc),
             _ => Err(MeshError::InvalidInput(format!(
                 "cannot infer mesh format from path '{}'",
                 path.display()
@@ -83,6 +102,12 @@ pub fn read_mesh(path: &Path, format: Option<MeshFormat>) -> Result<Mesh> {
         MeshFormat::Swan => Err(MeshError::InvalidInput(
             "SWAN boundary export is write-only".into(),
         )),
+        MeshFormat::Fvcom => fvcom::read(path),
+        MeshFormat::Mike21 => mike21::read(path),
+        MeshFormat::Triangle => triangle::read(path),
+        MeshFormat::Ww3Obc => Err(MeshError::InvalidInput(
+            "WAVEWATCH III open-boundary export is write-only".into(),
+        )),
     }
 }
 
@@ -94,6 +119,10 @@ pub fn write_mesh(path: &Path, format: MeshFormat, mesh: &Mesh) -> Result<()> {
         MeshFormat::TwoDm => twodm::write(path, mesh),
         MeshFormat::Gmsh => gmsh::write(path, mesh),
         MeshFormat::Swan => swan::write(path, mesh),
+        MeshFormat::Fvcom => fvcom::write(path, mesh),
+        MeshFormat::Mike21 => mike21::write(path, mesh),
+        MeshFormat::Triangle => triangle::write(path, mesh),
+        MeshFormat::Ww3Obc => ww3::write(path, mesh),
     }
 }
 
@@ -129,6 +158,12 @@ pub(crate) fn elevation_from_depth(d: f64) -> f64 {
 /// Strip a trailing `=`, `!`, or `#` comment from a line.
 pub(crate) fn strip_comment(line: &str) -> &str {
     let end = line.find(['=', '!', '#']).unwrap_or(line.len());
+    line[..end].trim()
+}
+
+/// Strip only `!` or `#` inline comments (preserving `key = value` headers).
+pub(crate) fn strip_inline_comment(line: &str) -> &str {
+    let end = line.find(['!', '#']).unwrap_or(line.len());
     line[..end].trim()
 }
 

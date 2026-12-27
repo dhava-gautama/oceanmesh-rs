@@ -118,4 +118,165 @@ mod tests {
         assert!(swan.contains("SWAN open-boundary"));
         assert!(swan.lines().count() >= 3);
     }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oceanmesh_core_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fvcom_bundle_roundtrip() {
+        let mesh = annulus_mesh();
+        let dir = temp_dir("fvcom");
+        let prefix = dir.join("case");
+        write_mesh(&prefix, MeshFormat::Fvcom, &mesh).unwrap();
+        assert!(dir.join("case_grd.dat").exists());
+        assert!(dir.join("case_dep.dat").exists());
+        assert!(dir.join("case_obc.dat").exists());
+        let back = read_mesh(&dir.join("case_grd.dat"), None).unwrap();
+        assert_eq!(mesh.nodes, back.nodes);
+        assert_eq!(mesh.z, back.z);
+        assert_eq!(mesh.elements, back.elements);
+        let open_orig = mesh
+            .nodestrings
+            .iter()
+            .find(|ns| ns.tag == BoundaryTag::Open)
+            .unwrap();
+        let open_back = back
+            .nodestrings
+            .iter()
+            .find(|ns| ns.tag == BoundaryTag::Open)
+            .unwrap();
+        assert_eq!(open_orig.nodes, open_back.nodes);
+        let dep = std::fs::read_to_string(dir.join("case_dep.dat")).unwrap();
+        let first_depth = dep
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap();
+        let z0 = mesh.z[0];
+        assert!((first_depth.parse::<f64>().unwrap() + z0).abs() < 1e-9);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mike21_roundtrip_is_lossless() {
+        let mesh = annulus_mesh();
+        let dir = temp_dir("mike21");
+        let path = dir.join("mesh.mesh");
+        write_mesh(&path, MeshFormat::Mike21, &mesh).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[MESH]"));
+        assert!(text.contains("[NODES]"));
+        assert!(text.contains("[ELEMENTS]"));
+        assert!(text.contains("[BOUNDARIES]"));
+        let back = read_mesh(&path, None).unwrap();
+        assert_eq!(mesh.nodes, back.nodes);
+        assert_eq!(mesh.z, back.z);
+        assert_eq!(mesh.elements, back.elements);
+        assert_eq!(mesh.nodestrings, back.nodestrings);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn triangle_node_ele_roundtrip() {
+        let mesh = annulus_mesh();
+        let dir = temp_dir("triangle");
+        let prefix = dir.join("swan");
+        write_mesh(&prefix, MeshFormat::Triangle, &mesh).unwrap();
+        assert!(dir.join("swan.node").exists());
+        assert!(dir.join("swan.ele").exists());
+        let back = read_mesh(&dir.join("swan.node"), None).unwrap();
+        assert_eq!(mesh.nodes, back.nodes);
+        assert_eq!(mesh.z, back.z);
+        assert_eq!(mesh.elements, back.elements);
+        let orig_open: Vec<_> = mesh
+            .nodestrings
+            .iter()
+            .filter(|ns| ns.tag == BoundaryTag::Open)
+            .map(|ns| ns.nodes.clone())
+            .collect();
+        let back_open: Vec<_> = back
+            .nodestrings
+            .iter()
+            .filter(|ns| ns.tag == BoundaryTag::Open)
+            .map(|ns| ns.nodes.clone())
+            .collect();
+        assert_eq!(orig_open, back_open);
+        for (a, b) in mesh.nodestrings.iter().zip(&back.nodestrings) {
+            assert_eq!(a.tag, b.tag);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ww3_obc_and_gmsh_open_boundary_tags() {
+        let mesh = annulus_mesh();
+        let obc = io::ww3::format_ww3_obc(&mesh);
+        let open_nodes: std::collections::BTreeSet<u32> = mesh
+            .nodestrings
+            .iter()
+            .filter(|ns| ns.tag == BoundaryTag::Open)
+            .flat_map(|ns| ns.nodes.iter().copied())
+            .collect();
+        assert!(obc.starts_with("$WAVEWATCH III"));
+        let lines: Vec<&str> = obc.lines().skip(1).collect();
+        assert_eq!(lines.len(), open_nodes.len());
+        for (i, line) in lines.iter().enumerate() {
+            let t: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(t.len(), 4);
+            assert_eq!(t[0].parse::<usize>().unwrap(), i + 1);
+            assert_eq!(t[1], "1");
+            assert_eq!(t[2], "2");
+            assert!(open_nodes.contains(&(t[3].parse::<u32>().unwrap() - 1)));
+        }
+        let msh = io::gmsh::format_msh(&mesh).unwrap();
+        assert!(msh.contains("1 2 \"open_boundary\""));
+        let open_ns = mesh
+            .nodestrings
+            .iter()
+            .find(|ns| ns.tag == BoundaryTag::Open)
+            .unwrap();
+        let a = open_ns.nodes[0] + 1;
+        let b = open_ns.nodes[1] + 1;
+        let needles = [format!(" 1 {a} {b}"), format!(" 1 {b} {a}")];
+        assert!(
+            msh.lines()
+                .any(|l| l.contains(" 1 2 2 1 ") && needles.iter().any(|n| l.contains(n))),
+            "open boundary segment {a}-{b} missing WW3 physical tag 2"
+        );
+    }
+
+    #[test]
+    fn new_formats_infer_and_parse() {
+        use std::str::FromStr;
+        assert_eq!(
+            MeshFormat::infer(std::path::Path::new("x.mesh")).unwrap(),
+            MeshFormat::Mike21
+        );
+        assert_eq!(
+            MeshFormat::infer(std::path::Path::new("case_grd.dat")).unwrap(),
+            MeshFormat::Fvcom
+        );
+        assert_eq!(
+            MeshFormat::infer(std::path::Path::new("swan.node")).unwrap(),
+            MeshFormat::Triangle
+        );
+        assert_eq!(
+            MeshFormat::infer(std::path::Path::new("out.obc")).unwrap(),
+            MeshFormat::Ww3Obc
+        );
+        assert_eq!(MeshFormat::from_str("fvcom").unwrap(), MeshFormat::Fvcom);
+        assert_eq!(MeshFormat::from_str("mike21").unwrap(), MeshFormat::Mike21);
+        assert_eq!(
+            MeshFormat::from_str("triangle").unwrap(),
+            MeshFormat::Triangle
+        );
+        assert_eq!(MeshFormat::from_str("ww3-obc").unwrap(), MeshFormat::Ww3Obc);
+    }
 }

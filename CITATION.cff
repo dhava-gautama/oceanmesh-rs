@@ -5,7 +5,7 @@ abstract: "Fast, pure-Rust unstructured coastal ocean mesh generation with Pytho
 type: software
 version: 0.1.0
 date-released: 2026-12-27
-license: "MIT OR Apache-2.0"
+license: MIT
 authors:
   - name: "oceanmesh-rs contributors"
 repository-code: "https://github.com/dhava-gautama/oceanmesh-rs"

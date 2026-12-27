@@ -32,7 +32,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install maturin pytest hypothesis ruff mypy \
-            numpy matplotlib xarray shapely pyogrio pyproj rasterio geopandas pandas scipy
+            numpy matplotlib xarray netCDF4 shapely pyogrio pyproj rasterio geopandas pandas scipy
 
       - name: Rust formatting
         run: cargo fmt --all -- --check

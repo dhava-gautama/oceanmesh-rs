@@ -6,20 +6,18 @@ by OceanMesh2D and DistMesh.
 
 ## Ground rules
 
-1. **Clean-room implementation.** Read OceanMesh2D source/docs to learn
-   algorithms and conventions, but keep any GPL reference checkout outside this
-   repository and never copy or mechanically translate its code. By
-   contributing you agree your changes are licensed under `MIT OR Apache-2.0`.
-2. **Pure Rust core.** `oceanmesh-core` must have zero C/C++/CGAL/GDAL system
+1. **Pure Rust core.** `oceanmesh-core` must have zero C/C++/CGAL/GDAL system
    dependencies and no network access. Geospatial file I/O belongs in the
    Python layer (`rasterio`, `pyogrio`, `shapely`, `pyproj`).
-3. **Keep it simple.** Prefer small composable modules and clear data flow
+2. **Keep it simple.** Prefer small composable modules and clear data flow
    (`GeoData -> EdgeFx -> MeshGen -> Mesh`). Legacy MATLAB-only ADCIRC
    utilities (`fort.13`/`fort.15`, weirs, SAL) are intentionally out of scope
    until after v1.0.
-4. **No large datasets in git.** Raw GEBCO/SRTM15+/BATNAS/GSHHG/OSM downloads
+3. **No large datasets in git.** Raw GEBCO/SRTM15+/BATNAS/GSHHG/OSM downloads
    stay untracked (`data/`). Only small clipped fixtures in `tests/fixtures/`
    and reproducible fetch scripts belong in the repository.
+
+By contributing you agree your changes are licensed under `MIT`.
 
 ## Development setup
 
@@ -76,8 +74,6 @@ cargo run -p oceanmesh-cli -- validate out/mesh.2dm
 - Keep analytical fixtures (annulus, synthetic strait) fast so the default
   test suite stays under a few seconds.
 - Run `ruff format` before committing Python changes.
-- Benchmark artifacts must stay free of usernames, hostnames, IP addresses,
-  and local filesystem paths; `benchmarks/run_benchmarks.py` enforces this.
 
 ## Releasing
 

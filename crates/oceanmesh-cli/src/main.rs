@@ -44,6 +44,9 @@ enum Commands {
         from: Option<String>,
     },
     /// Convert a mesh between supported formats.
+    ///
+    /// FVCOM (--to fvcom) and Triangle (--to triangle) treat OUTPUT as a file
+    /// prefix; other formats use OUTPUT as the output file path.
     Convert {
         input: PathBuf,
         output: PathBuf,
@@ -161,5 +164,9 @@ fn to_fmt_label(fmt: MeshFormat) -> &'static str {
         MeshFormat::TwoDm => "2dm",
         MeshFormat::Gmsh => "msh",
         MeshFormat::Swan => "swan",
+        MeshFormat::Fvcom => "fvcom (grd/dep/obc)",
+        MeshFormat::Mike21 => "mike21 (.mesh)",
+        MeshFormat::Triangle => "triangle (.node/.ele)",
+        MeshFormat::Ww3Obc => "ww3obc",
     }
 }

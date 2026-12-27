@@ -140,9 +140,12 @@ Generation stages:
 
 | Member | Description |
 | --- | --- |
-| `nodes` | `(n, 2)` float64 projected coordinates (m) |
+| `nodes` | `(n, 2)` float64 coordinates in the mesh CRS (metres for projected meshes) |
 | `x`, `y` | coordinate columns |
 | `z` | `(n,)` float64 bed elevation (m, +up) |
+| `elevation` | alias for `z` (positive up) |
+| `depth` | bathymetry depth `-z` (positive down) |
+| `crs` | current CRS string (`None` for planar meshes without a CRS) |
 | `elements` | `(m, 3)` uint32 CCW triangle connectivity |
 | `nodestrings` | list of `Nodestring(tag, nodes)` with `tag` in `{"open", "land"}` |
 | `open_nodestrings`, `land_nodestrings` | filtered nodestring lists |
@@ -158,21 +161,51 @@ Generation stages:
 | `sample_bathymetry(geodata=None, fill=np.nan)` | sample source raster at mesh nodes |
 | `assign_nodestrings(open_boundaries=None)` | re-tag boundary nodestrings |
 | `set_nodestrings(items)` | replace nodestrings from `(tag, nodes)` pairs |
-| `set_z(z)` | replace node bed elevations |
+| `set_z(z)` | replace node bed elevations (positive up) |
+| `set_depth(values, positive_down=True)` | set bathymetry from depths (positive down) or elevations (positive up) |
+| `to_lonlat()` | copy reprojected to WGS84 longitude/latitude using `mesh.crs` |
+| `reproject(dst_crs)` | copy reprojected from `mesh.crs` to any `pyproj` CRS |
 | `copy()` | deep copy |
-| `read(path, format=None)` | read `fort.14`, `.gr3`, `.2dm`, `.msh` |
-| `write(path, format=None)` | format inferred from extension (`fort.14`/`.14`, `.gr3`, `.2dm`, `.msh`, `.swan`/`.bnd`) |
-| `write_fort14`, `write_gr3`, `write_2dm`, `write_msh`, `write_swan_boundary` | format-specific writers |
+| `read(path, format=None)` | read `fort.14`, `.gr3`, `.2dm`, `.msh`, MIKE 21 `.mesh`, Triangle `.node`/`.ele`, FVCOM bundles |
+| `write(path, format=None)` | infer format from extension (`fort.14`/`.14`, `.gr3`, `.2dm`, `.msh`, `.mesh`, `.node`, `.swan`/`.bnd`, `.obc`; pass `format="fvcom"`/`"triangle"` for prefixes) |
+| `write_fort14`, `write_gr3`, `write_2dm`, `write_msh`, `write_swan_boundary` | existing model writers |
+| `write_ugrid(path, *, positive_down=True, title=None, crs=None)` | CF/UGRID 1.0 NetCDF for Delft3D-FM, QGIS/MDAL, uxarray |
+| `write_fvcom(prefix, *, positive_down=True)` | `<prefix>_grd.dat`, `<prefix>_dep.dat`, `<prefix>_obc.dat` |
+| `write_mike21(path, *, positive_down=False)` | DHI MIKE 21 `.mesh` ASCII with boundary type codes 1 (land) / 2 (open) |
+| `write_triangle(prefix, *, positive_down=True)` | Triangle `<prefix>.node` and `<prefix>.ele` (SWAN unstructured) |
+| `write_ww3_obc(path)` | WAVEWATCH III `UGOBCFILE` open-boundary node lines |
 | `to_xarray()`, `to_geodataframe(lonlat=True)`, `to_geojson(...)`, `to_geopackage(...)` | export helpers |
 | `plot(...)`, `plot_quality(...)` | matplotlib diagnostics |
 
-I/O conventions:
+### Coordinate and bathymetry sign conventions
+
+- Internal mesh storage: projected or lon/lat coordinates in `nodes`, bed elevation `z` positive up (negative below sea level).
+- `Mesh.to_lonlat()` and `Mesh.reproject(dst_crs)` use `pyproj` (available with the `geo` extra); the `crs` attribute tracks the active coordinate system. Planar meshes built without a CRS raise `ValueError` for these methods.
+- `Mesh.depth` is positive down (`-z`); `Mesh.elevation` is positive up (`z`). `Mesh.set_depth(values, positive_down=True)` converts explicitly.
+
+| Format | Bathymetry column | Default sign | Override |
+| --- | --- | --- | --- |
+| `fort.14` (ADCIRC) | depth | positive down (`-z`) | fixed model convention |
+| `.gr3` (SCHISM) | depth | positive down (`-z`) | fixed model convention |
+| `.2dm` (SMS) | `z` | positive up (`z`) | fixed model convention |
+| `.msh` (Gmsh/WW3/Thetis) | node `z` | positive up (`z`) | fixed model convention |
+| UGRID `.nc` | `mesh2d_depth`, `mesh2d_bed_elevation`, `mesh2d_bathymetry` | positive down for `depth` + `bathymetry` | `write_ugrid(positive_down=False)` makes `bathymetry` positive up |
+| FVCOM `_dep.dat` | `X Y depth` | positive down (`-z`) | `write_fvcom(positive_down=False)` writes elevation |
+| MIKE 21 `.mesh` | node `z` | positive up (`z`) | `write_mike21(positive_down=True)` writes depth |
+| Triangle `.node` | first node attribute | positive down (`-z`) | `write_triangle(positive_down=False)` writes elevation |
+
+Format details:
 
 - `fort.14`: legacy ADCIRC open/land boundary sections, grouped open-first then land; nodes numbered 1-based; depth = `-z`.
 - `.gr3`: SCHISM node/element lines plus nodestring section; first node of an open nodestring is written negative; depth = `-z`.
 - `.2dm`: `MESH2D`, `E3T`, `ND`, and `NS` lines; `NS` first node negative for open boundaries; elevation stored directly.
-- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2).
-- SWAN export: comment header plus one row `x1 y1 x2 y2 n_nodes` per open nodestring.
+- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2); node/element records are compatible with WAVEWATCH III `READMSH`.
+- `ww3obc`: comment header plus lines `element_index n_tags tag node_id` (`tag = 2`, 1-based node ids) for WAVEWATCH III `READMSHOBC`.
+- `fvcom`: `Node Number = N` / `Cell Number = M` headers, 1-based nodes and triangles, `_dep.dat` with `X Y depth`, `_obc.dat` with `OBC Node Number = K` and lines `index node_id 1`.
+- `mike21`: `[MESH]` (`version`, `node_count`, `element_count`, `boundary_count`), `[NODES]` (`id x y z`), `[ELEMENTS]` (`id n1 n2 n3`), `[BOUNDARIES]` (`id type n_nodes node...`, type 1 land / 2 open).
+- `triangle`: `.node` header `N 2 1 1` with `id x y attr marker` (marker 1 open, 2 land, 0 interior); `.ele` header `M 3 0` with `id n1 n2 n3`.
+- SWAN boundary export: comment header plus one row `x1 y1 x2 y2 n_nodes` per open nodestring.
+- UGRID 1.0: `mesh2d` topology variable with `cf_role="mesh_topology"`, `topology_dimension=2`, node/face/edge coordinates, 0-based `mesh2d_face_nodes`/`mesh2d_edge_nodes`/`mesh2d_face_edges` connectivities, CRS variable (`grid_mapping="crs"`), and `mesh2d_depth` / `mesh2d_bed_elevation` / `mesh2d_bathymetry` node variables under `Conventions = "CF-1.8 UGRID-1.0"`.
 
 ## Top-level geometry helpers
 
@@ -209,6 +242,7 @@ mesh_to_xarray(mesh) -> xarray.Dataset
 mesh_to_geodataframe(mesh, lonlat=True) -> geopandas.GeoDataFrame
 mesh_to_geojson(mesh, path, lonlat=True)
 mesh_to_geopackage(mesh, path, layer="mesh", lonlat=True)
+mesh_to_ugrid(mesh, path, *, positive_down=True, title=None, crs=None) -> None
 ```
 
 The xarray dataset carries `x`, `y`, `z`, `element_node(element, vertex)`, `min_angle_deg(element)`, `quality(element)`, and optional `lon`/`lat` for geographic domains. GeoDataFrame exports include element polygons with `z_mean`, `min_angle_deg`, and `quality`.
@@ -225,7 +259,7 @@ oceanmesh validate <mesh> [--from FORMAT]
 oceanmesh convert <input> <output> [--from FORMAT] [--to FORMAT]
 ```
 
-Formats: `fort14`/`14`/`adcirc`, `gr3`/`schism`, `2dm`/`sms`, `msh`/`gmsh`, `swan` (write-only).
+Formats: `fort14`/`14`/`adcirc`, `gr3`/`schism`, `2dm`/`sms`, `msh`/`gmsh`, `mesh`/`mike21`, `triangle`/`node`/`ele`, `fvcom`, `ww3obc`/`obc`, `swan` (SWAN boundary export is write-only). `convert --to fvcom` and `--to triangle` treat OUTPUT as a file prefix; `--to ww3obc` writes a single `.obc` file. CF/UGRID NetCDF is available through Python `Mesh.write_ugrid` (pure-Rust `oceanmesh-core` has no NetCDF dependency).
 
 ### `generate` config schema
 
@@ -250,7 +284,7 @@ seed = 7
 max_iter = 12
 max_points = 80000
 cleanup = true
-formats = ["fort14", "gr3", "2dm", "msh", "swan"]  # default ["fort14", "gr3"]
+formats = ["fort14", "gr3", "2dm", "msh", "swan"]  # also: mesh, triangle, fvcom, ww3obc; default ["fort14", "gr3"]
 
 # Bathymetry: either a constant elevation or a north-up 2-D elevation grid.
 constant_elevation = -50.0
@@ -264,4 +298,8 @@ exterior = [ [0.0, 0.0], [12000.0, 0.0], [12000.0, 12000.0], [0.0, 12000.0] ]
 holes = [ [ [4000.0, 4000.0], [8000.0, 4000.0], [8000.0, 8000.0], [4000.0, 8000.0] ] ]
 ```
 
-Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, and `<name>_open.swan` (SWAN uses open-boundary nodestrings only). Generated meshes are validated before writing; the command prints node/element counts, min/median angles, and mean quality.
+Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, min/median angles, and mean quality.
+
+## License
+
+MIT - see [`LICENSE`](../LICENSE).

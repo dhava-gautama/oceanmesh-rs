@@ -289,6 +289,10 @@ fn format_target(
         "2dm" | "sms" => (MeshFormat::TwoDm, format!("{name}.2dm")),
         "msh" | "gmsh" => (MeshFormat::Gmsh, format!("{name}.msh")),
         "swan" | "bnd" | "swan_bnd" => (MeshFormat::Swan, format!("{name}_open.swan")),
+        "fvcom" => (MeshFormat::Fvcom, name.to_string()),
+        "mike21" | "mike" | "mesh" => (MeshFormat::Mike21, format!("{name}.mesh")),
+        "triangle" | "tri" => (MeshFormat::Triangle, name.to_string()),
+        "ww3obc" | "ww3-obc" | "ww3_obc" | "obc" => (MeshFormat::Ww3Obc, format!("{name}.obc")),
         other => return Err(format!("unknown output format '{other}'")),
     };
     Ok((fmt, out_dir.join(filename)))

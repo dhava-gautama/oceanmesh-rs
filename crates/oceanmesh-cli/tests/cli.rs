@@ -220,3 +220,120 @@ fn generate_reports_bad_config_and_missing_files() {
     assert!(!missing.status.success());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn convert_and_generate_new_ascii_model_formats() {
+    let root = test_dir("new_formats");
+    let config = root.join("config.toml");
+    let custom = TOML_CONFIG.replace(
+        "formats = [\"fort14\", \"gr3\", \"2dm\", \"swan\"]",
+        "formats = [\"fort14\", \"mesh\", \"triangle\", \"fvcom\", \"ww3obc\"]",
+    );
+    fs::write(&config, custom).unwrap();
+    let out = root.join("out");
+    let output = run(&[
+        "generate",
+        config.to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in [
+        "annulus.fort.14",
+        "annulus.mesh",
+        "annulus.node",
+        "annulus.ele",
+        "annulus_grd.dat",
+        "annulus_dep.dat",
+        "annulus_obc.dat",
+        "annulus.obc",
+    ] {
+        assert!(out.join(name).exists(), "missing {name}");
+    }
+    let base_mesh = read_mesh(&out.join("annulus.fort.14"), Some(MeshFormat::Fort14)).unwrap();
+
+    let mike = read_mesh(&out.join("annulus.mesh"), None).unwrap();
+    assert_eq!(mike.nodes, base_mesh.nodes);
+    assert_eq!(mike.elements, base_mesh.elements);
+    assert!(mike.validate().is_valid());
+    let mike_text = fs::read_to_string(out.join("annulus.mesh")).unwrap();
+    assert!(mike_text.contains("[MESH]"));
+    assert!(mike_text.contains("\n1 2 "));
+    assert!(mike_text.contains("\n1 1 "));
+
+    let tri = read_mesh(&out.join("annulus.node"), None).unwrap();
+    assert_eq!(tri.nodes, base_mesh.nodes);
+    assert_eq!(tri.elements, base_mesh.elements);
+    assert!(tri.validate().is_valid());
+
+    let fvcom = read_mesh(&out.join("annulus_grd.dat"), None).unwrap();
+    assert_eq!(fvcom.nodes, base_mesh.nodes);
+    assert_eq!(fvcom.elements, base_mesh.elements);
+    assert!(fvcom.validate().is_valid());
+    let dep_text = fs::read_to_string(out.join("annulus_dep.dat")).unwrap();
+    let dep_depth: f64 = dep_text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .nth(2)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((dep_depth + base_mesh.z[0]).abs() < 1e-9);
+
+    let obc = fs::read_to_string(out.join("annulus.obc")).unwrap();
+    assert!(obc.starts_with("$WAVEWATCH III"));
+    assert!(obc.lines().count() > 1);
+
+    // Convert from fort.14 to the new ASCII formats using --to.
+    let converted_mesh = root.join("converted.mesh");
+    let convert_mesh = run(&[
+        "convert",
+        out.join("annulus.fort.14").to_str().unwrap(),
+        converted_mesh.to_str().unwrap(),
+    ]);
+    assert!(convert_mesh.status.success());
+
+    let tri_prefix = root.join("converted_tri");
+    let convert_tri = run(&[
+        "convert",
+        out.join("annulus.fort.14").to_str().unwrap(),
+        tri_prefix.to_str().unwrap(),
+        "--to",
+        "triangle",
+    ]);
+    assert!(convert_tri.status.success());
+    assert!(root.join("converted_tri.node").exists());
+    assert!(root.join("converted_tri.ele").exists());
+
+    let fvcom_prefix = root.join("converted_fvcom");
+    let convert_fvcom = run(&[
+        "convert",
+        out.join("annulus.fort.14").to_str().unwrap(),
+        fvcom_prefix.to_str().unwrap(),
+        "--to",
+        "fvcom",
+    ]);
+    assert!(convert_fvcom.status.success());
+    assert!(root.join("converted_fvcom_grd.dat").exists());
+    assert!(root.join("converted_fvcom_dep.dat").exists());
+    assert!(root.join("converted_fvcom_obc.dat").exists());
+
+    let obc_out = root.join("converted.obc");
+    let convert_obc = run(&[
+        "convert",
+        out.join("annulus.fort.14").to_str().unwrap(),
+        obc_out.to_str().unwrap(),
+    ]);
+    assert!(convert_obc.status.success());
+    assert!(fs::read_to_string(&obc_out)
+        .unwrap()
+        .starts_with("$WAVEWATCH III"));
+
+    let _ = fs::remove_dir_all(&root);
+}

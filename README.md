@@ -1,7 +1,7 @@
 # oceanmesh-rs
 
 [![CI](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
 [![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](pyproject.toml)
 
@@ -25,10 +25,50 @@ GeoData ──► EdgeFx ──► MeshGen ──► Mesh
 | --- | --- | --- | --- |
 | Runtime | Pure Rust core, PyO3/NumPy Python layer, standalone CLI | MATLAB + `m_map` | Python bindings around CGAL/C++ |
 | Install friction | Prebuilt wheels built in CI; source install needs only Rust 1.85+ | MATLAB license + manual setup scripts | CGAL, Boost/GMP/MPFR, C++ toolchain (or conda) |
-| License | MIT OR Apache-2.0 | GPL-3.0 | GPL-3.0 |
+| License | MIT | GPL-3.0 | GPL-3.0 |
 | Native I/O | ADCIRC `fort.14`, SCHISM `.gr3`, SMS `.2dm`, Gmsh `.msh`, SWAN boundary export | ADCIRC, SCHISM, SMS, WW3 utilities | ADCIRC/SCHISM/SMS workflows |
 | Determinism | Fixed-seed byte-deterministic output; lossless `fort.14`/`.gr3`/`.2dm` round-trips | MATLAB RNG and version dependent | Depends on CGAL/version/platform |
 | Python API | `oceanmesh_rs`: `GeoData → EdgeFx → MeshGen → Mesh` | MATLAB classes/scripts | Python `oceanmesh` package |
+
+## Supported ocean and wave models
+
+`oceanmesh-rs` generates unstructured triangular meshes and exports solver-ready formats:
+
+| Model / framework | Format | Notes |
+| --- | --- | --- |
+| ADCIRC | `fort.14` | Legacy open/land boundary sections; depth positive down; lossless round-trip |
+| SCHISM | `.gr3` | Nodestring boundary section with signed open-boundary first node; depth positive down |
+| Delft3D-FM / QGIS (MDAL) / uxarray | CF/UGRID 1.0 `.nc` | Node/face/edge coordinates and connectivity, CRS metadata, depth + elevation |
+| FVCOM | `*_grd.dat`, `*_dep.dat`, `*_obc.dat` | 1-based grid, `X Y depth` depth file, open-boundary node list |
+| MIKE 21 | `.mesh` | `[MESH]`/`[NODES]`/`[ELEMENTS]`/`[BOUNDARIES]`; type 1 land, type 2 open |
+| WAVEWATCH III | `.msh` (+ `.obc`) | Gmsh 2.2 physical tags for open/land boundaries + `UGOBCFILE` open-boundary nodes |
+| SWAN | `.fort.14`, `.node`+`.ele`, open-boundary `.swan` | Triangle `.node`/`.ele` with depth attribute and boundary markers |
+| SMS / TUFLOW FV | `.2dm` | `MESH2D` with `E3T`, `ND`, and `NS` records; lossless round-trip |
+| Thetis / Firedrake | `.msh` | Gmsh 2.2 ASCII with physical boundary groups |
+
+`oceanmesh-rs` builds unstructured triangular meshes. Structured-grid frameworks such as MOM6/CROCODILE or CROCO/ROMS use separate curvilinear grid generators.
+
+```python
+from oceanmesh_rs import GeoData, EdgeFx, MeshGen
+
+geodata = GeoData.from_files(
+    (105.05, -6.95, 106.65, -5.70),
+    "data/processed/sunda_land.geojson",
+    "data/processed/sunda_bathy.tif",
+)
+edgefx = EdgeFx(geodata, h0=800.0, max_el=3200.0, dis=0.12, wl=60.0, grade=0.2)
+mesh = MeshGen(geodata, edgefx, max_iter=14, seed=42).generate()
+
+ll = mesh.to_lonlat()                       # WGS84 lon/lat copy; mesh.reproject(crs) also available
+ll.write_fort14("sunda.fort.14")            # ADCIRC (depth positive down)
+ll.write_ugrid("sunda_ugrid.nc")            # CF/UGRID 1.0 for Delft3D-FM, QGIS/MDAL, uxarray
+ll.write_fvcom("sunda_fvcom")               # sunda_fvcom_grd.dat, _dep.dat, _obc.dat
+ll.write_mike21("sunda.mesh")               # MIKE 21 ASCII; positive_down=False default
+mesh.write_triangle("sunda_swan")           # sunda_swan.node + sunda_swan.ele
+mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary nodes
+```
+
+`mesh.depth` returns bathymetry positive down (`-z`); `mesh.elevation` returns bed elevation positive up (`z`). `mesh.set_depth(values, positive_down=True)` accepts either convention. Exporter-specific conventions are documented in [`docs/API.md`](docs/API.md).
 
 ## Installation
 
@@ -38,6 +78,9 @@ Install from GitHub source (requires Rust 1.85+ and Python 3.10–3.13):
 
 ```bash
 pip install "git+https://github.com/dhava-gautama/oceanmesh-rs.git"
+
+# with geospatial, NetCDF/UGRID, and plotting extras:
+pip install "oceanmesh-rs[geo,plot] @ git+https://github.com/dhava-gautama/oceanmesh-rs.git"
 ```
 
 Or clone and build locally:
@@ -141,7 +184,7 @@ oceanmesh validate out/mesh.gr3
 oceanmesh convert out/mesh.fort.14 out/mesh.2dm
 ```
 
-`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats). See [`docs/API.md`](docs/API.md) for the schema. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
+`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
 
 ## Sunda Strait / Banten benchmarks
 
@@ -156,7 +199,7 @@ Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land po
 | Sunda Strait | medium | 800 | 10,780 | 19,555 | 0.736 | 26,574 | 169.2 | 21.86 | 49.59 | 0.949 | yes |
 | Sunda Strait | high | 350 | 32,082 | 59,414 | 3.318 | 17,906 | 208.7 | 21.36 | 49.84 | 0.952 | yes |
 
-Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md); `benchmarks/run_benchmarks.py` refuses to write artifacts containing IPv4 addresses, local paths, usernames, or hostnames.
+Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md).
 
 ![Benchmark runtime, throughput, and quality](docs/images/benchmark_plot.png)
 
@@ -182,7 +225,8 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - Mainland/island boundary slivers removed deterministically; Sunda/Banten regression fixtures require `min_angle >= 20°`.
 - Byte-for-byte deterministic output for a fixed seed.
 - Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
-- CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert`.
+- Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
+- CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).
 
 Run locally:
 
@@ -210,13 +254,9 @@ mypy python/oceanmesh_rs
 | `tests/` | Python tests, property tests, small real fixture |
 | `.github/workflows/` | CI, cross-platform wheels, tagged releases |
 
-## Scope (KISS v0.1)
-
-The v0.1 pipeline focuses on mesh generation, sizing, cleanup, validation, and mesh I/O. Legacy MATLAB-only ADCIRC forcing/utility formats (`fort.13`/`fort.15`, weir structures, SAL) are deferred until after v1.0.
-
 ## License and citations
 
-Dual-licensed under **MIT OR Apache-2.0** (see [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)). Citation metadata is in [`CITATION.cff`](CITATION.cff).
+Licensed under the **MIT License** (see [`LICENSE`](LICENSE)). Citation metadata is in [`CITATION.cff`](CITATION.cff).
 
 The pipeline and coastal heuristics follow the ideas of OceanMesh2D and DistMesh. This is an original clean-room Rust/Python implementation; no GPL MATLAB code is copied or translated.
 

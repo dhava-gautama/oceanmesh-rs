@@ -6,7 +6,7 @@ use std::str::FromStr;
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
 use oceanmesh_core::geometry::{self, MultiPolygon, Point, Polygon};
 use oceanmesh_core::gradient;
-use oceanmesh_core::io::{self, MeshFormat};
+use oceanmesh_core::io::{self, fvcom, mike21, triangle, ww3, MeshFormat};
 use oceanmesh_core::mesh::{BoundaryTag, CleanupParams, Mesh, Nodestring};
 use oceanmesh_core::mesher::{generate_mesh as core_generate_mesh, MeshGenParams};
 use oceanmesh_core::sizing::{
@@ -437,6 +437,25 @@ impl PyMesh {
         io::write_mesh(Path::new(path), MeshFormat::Swan, &self.inner).map_err(to_py)
     }
 
+    #[pyo3(signature = (prefix, positive_down=true))]
+    fn write_fvcom(&self, prefix: &str, positive_down: bool) -> PyResult<()> {
+        fvcom::write_with_sign(Path::new(prefix), &self.inner, positive_down).map_err(to_py)
+    }
+
+    #[pyo3(signature = (path, positive_down=false))]
+    fn write_mike21(&self, path: &str, positive_down: bool) -> PyResult<()> {
+        mike21::write_with_sign(Path::new(path), &self.inner, positive_down).map_err(to_py)
+    }
+
+    #[pyo3(signature = (prefix, positive_down=true))]
+    fn write_triangle(&self, prefix: &str, positive_down: bool) -> PyResult<()> {
+        triangle::write_with_sign(Path::new(prefix), &self.inner, positive_down).map_err(to_py)
+    }
+
+    fn write_ww3_obc(&self, path: &str) -> PyResult<()> {
+        ww3::write(Path::new(path), &self.inner).map_err(to_py)
+    }
+
     fn copy(&self) -> Self {
         self.clone()
     }
@@ -468,6 +487,17 @@ impl PyMesh {
             v.push(p.y);
         }
         PyArray1::from_vec(py, v)
+    }
+
+    fn set_nodes(&mut self, nodes: PyReadonlyArray2<'_, f64>) -> PyResult<()> {
+        let pts = read_points(&nodes)?;
+        if pts.len() != self.inner.nodes.len() {
+            return Err(PyValueError::new_err(
+                "new node array length must match the existing mesh",
+            ));
+        }
+        self.inner.nodes = pts;
+        Ok(())
     }
 
     fn z<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {

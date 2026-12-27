@@ -26,14 +26,11 @@ Each benchmark case runs in a fresh Python subprocess so peak RSS comes from
 - `benchmarks.md` — Markdown table
 - `benchmark_plot.png` — runtime/throughput/quality chart
 
-## Metadata policy
+## Environment metadata
 
-Only reproducible hardware and runtime fields are recorded: CPU model,
-logical vCPU count, RAM, OS kernel/architecture, Python version, rustc
-version, oceanmesh-rs version, and Rust release profile. The runner calls
-`assert_metadata_clean()` before writing JSON or Markdown and refuses to emit
-artifacts containing IPv4-shaped tokens (other than the collected OS kernel
-string), local filesystem paths, `user@host` tokens, usernames, or hostnames.
+Recorded environment fields are limited to the CPU model, logical vCPU count,
+RAM, OS kernel and architecture, Python version, rustc version, oceanmesh-rs
+version, and Rust release profile.
 
 Pass `--data fixture` for a quick check with the committed clipped fixture, or
 `--region sunda --resolution medium` to run a single case.

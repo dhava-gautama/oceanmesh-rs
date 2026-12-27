@@ -45,10 +45,14 @@ class Mesh:
         inner: _core.Mesh,
         geodata: GeoData | None = None,
         edgefx: EdgeFx | None = None,
+        crs: str | None = None,
     ) -> None:
         self._inner = inner
         self.geodata = geodata
         self.edgefx = edgefx
+        if crs is None and geodata is not None:
+            crs = geodata.projection
+        self.crs: str | None = crs
         self._nodes: np.ndarray | None = None
         self._elements: np.ndarray | None = None
         self._z: np.ndarray | None = None
@@ -121,7 +125,17 @@ class Mesh:
         self._nodestrings = None
 
     def copy(self) -> Mesh:
-        return Mesh(self._inner.copy(), geodata=self.geodata, edgefx=self.edgefx)
+        return Mesh(self._inner.copy(), geodata=self.geodata, edgefx=self.edgefx, crs=self.crs)
+
+    @property
+    def elevation(self) -> np.ndarray:
+        """Bed elevation in metres, positive up (alias for ``z``)."""
+        return self.z
+
+    @property
+    def depth(self) -> np.ndarray:
+        """Bathymetry depth in metres, positive down (``-z``)."""
+        return -self.z
 
     def total_area(self) -> float:
         return float(self._inner.total_area())
@@ -148,6 +162,47 @@ class Mesh:
 
     def write_swan_boundary(self, path: str | Path) -> None:
         self._inner.write_swan_boundary(str(path))
+
+    def write_fvcom(self, prefix: str | Path, *, positive_down: bool = True) -> None:
+        """Write ``*_grd.dat``, ``*_dep.dat``, and ``*_obc.dat``.
+
+        ``prefix`` is used as the FVCOM case prefix. FVCOM expects depths
+        positive down, so ``positive_down=True`` writes ``-z`` in ``_dep.dat``.
+        """
+        self._inner.write_fvcom(str(prefix), bool(positive_down))
+
+    def write_mike21(self, path: str | Path, *, positive_down: bool = False) -> None:
+        """Write DHI MIKE 21 ``.mesh`` ASCII with land/open boundary codes.
+
+        Nodes store bed elevation (positive up) by default; pass
+        ``positive_down=True`` to write positive-down depths instead.
+        """
+        self._inner.write_mike21(str(path), bool(positive_down))
+
+    def write_triangle(self, prefix: str | Path, *, positive_down: bool = True) -> None:
+        """Write Triangle ``.node`` and ``.ele`` files for unstructured SWAN.
+
+        The node attribute is depth positive down by default; pass
+        ``positive_down=False`` to write bed elevation instead.
+        """
+        self._inner.write_triangle(str(prefix), bool(positive_down))
+
+    def write_ww3_obc(self, path: str | Path) -> None:
+        """Write a WAVEWATCH III open-boundary node file (``UGOBCFILE``)."""
+        self._inner.write_ww3_obc(str(path))
+
+    def write_ugrid(
+        self,
+        path: str | Path,
+        *,
+        positive_down: bool = True,
+        title: str | None = None,
+        crs: str | None = None,
+    ) -> None:
+        """Write CF/UGRID 1.0 NetCDF topology with node/face/edge connectivity."""
+        from .export import mesh_to_ugrid
+
+        mesh_to_ugrid(self, path, positive_down=positive_down, title=title, crs=crs)
 
     # ------------------------------------------------------------- operations
     def orient_ccw(self) -> int:
@@ -177,6 +232,58 @@ class Mesh:
             raise ValueError(f"z must have shape ({self.n_nodes},)")
         self._inner.set_z(arr)
         self._z = None
+
+    def set_depth(self, values: Any, *, positive_down: bool = True) -> None:
+        """Set bathymetry from depths (positive down) or elevations (positive up)."""
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.shape != (self.n_nodes,):
+            raise ValueError(f"bathymetry must have shape ({self.n_nodes},)")
+        self.set_z(-arr if positive_down else arr)
+
+    def _with_nodes(self, nodes: np.ndarray, crs: str | None) -> Mesh:
+        inner = self._inner.copy()
+        inner.set_nodes(np.ascontiguousarray(nodes, dtype=np.float64))
+        return Mesh(inner, geodata=self.geodata, edgefx=self.edgefx, crs=crs)
+
+    def to_lonlat(self) -> Mesh:
+        """Return a copy of the mesh with WGS84 longitude/latitude coordinates."""
+        if self.crs is None:
+            raise ValueError(
+                "Mesh has no CRS; build it from GeoData.from_files or pass a CRS explicitly"
+            )
+        try:
+            from pyproj import CRS, Transformer
+        except ImportError as exc:  # pragma: no cover
+            raise ImportError(
+                "pyproj is required for Mesh.to_lonlat(); install oceanmesh-rs[geo]"
+            ) from exc
+        dst = CRS.from_epsg(4326)
+        src = CRS.from_user_input(self.crs)
+        if src == dst:
+            return self._with_nodes(self.nodes.copy(), "EPSG:4326")
+        transformer = Transformer.from_crs(src, dst, always_xy=True)
+        lon, lat = transformer.transform(self.x, self.y)
+        return self._with_nodes(np.column_stack([lon, lat]), "EPSG:4326")
+
+    def reproject(self, dst_crs: Any) -> Mesh:
+        """Return a copy reprojected from the mesh CRS to ``dst_crs``."""
+        if self.crs is None:
+            raise ValueError(
+                "Mesh has no source CRS; build it from GeoData.from_files or pass a CRS explicitly"
+            )
+        try:
+            from pyproj import CRS, Transformer
+        except ImportError as exc:  # pragma: no cover
+            raise ImportError(
+                "pyproj is required for Mesh.reproject(); install oceanmesh-rs[geo]"
+            ) from exc
+        src = CRS.from_user_input(self.crs)
+        dst = CRS.from_user_input(dst_crs)
+        if src == dst:
+            return self._with_nodes(self.nodes.copy(), dst.to_string())
+        transformer = Transformer.from_crs(src, dst, always_xy=True)
+        x, y = transformer.transform(self.x, self.y)
+        return self._with_nodes(np.column_stack([x, y]), dst.to_string())
 
     def interpolate_bathymetry(self, elevation: EdgeFx | _core.SizeGrid, fill: float = 0.0) -> None:
         if isinstance(elevation, EdgeFx):
