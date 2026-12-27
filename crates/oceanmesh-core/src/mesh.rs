@@ -748,6 +748,13 @@ impl Mesh {
 
         if params.fix_low_valence {
             report.removed_low_valence = self.fix_low_valence();
+            let scale = self
+                .bbox()
+                .map_or(1.0, |b| b.width().max(b.height()).max(1.0));
+            let area_eps = 1e-14 * scale * scale;
+            report.removed_low_valence += self.fix_boundary_slivers(params.sliver_angle_deg);
+            report.removed_low_valence +=
+                self.collapse_boundary_slivers(params.sliver_angle_deg, area_eps);
         }
         if params.flip_slivers {
             report.flipped_edges =
@@ -755,6 +762,14 @@ impl Mesh {
         }
         if params.smooth_iterations > 0 {
             report.smoothed_moves = self.laplacian_smooth(params.smooth_iterations);
+        }
+        if params.fix_low_valence || params.flip_slivers {
+            let scale = self
+                .bbox()
+                .map_or(1.0, |b| b.width().max(b.height()).max(1.0));
+            let area_eps = 1e-14 * scale * scale;
+            report.smoothed_moves +=
+                self.improve_sliver_angles(params.sliver_angle_deg, area_eps, 8);
         }
         report.removed_degenerate += self.remove_degenerate();
         self.compact_used_nodes();
@@ -1899,6 +1914,586 @@ impl Mesh {
         Ok(out)
     }
 
+    /// Remove low-valence boundary vertices that create boundary slivers.
+    ///
+    /// For a boundary vertex incident to exactly two triangles, the two
+    /// triangles can be replaced by the single triangle joining the remaining
+    /// neighbours (oriented consistently with the surrounding manifold). The
+    /// removal is accepted only when it strictly raises the local minimum
+    /// angle, preserves directed-edge orientation and 2-manifoldness, and the
+    /// vertex is not a PSLG constraint vertex. Returns the number of removed
+    /// boundary vertices.
+    fn fix_boundary_slivers(&mut self, angle_target_deg: f64) -> usize {
+        let scale = self
+            .bbox()
+            .map_or(1.0, |b| b.width().max(b.height()).max(1.0));
+        let area_eps = 1e-14 * scale * scale;
+        let constraint_vertices = self.constraint_vertex_set();
+        let mut removed = 0usize;
+        let max_passes = 128usize;
+        for _ in 0..max_passes {
+            let n = self.nodes.len();
+            let boundary = self.boundary_vertex_set();
+            let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (ti, tri) in self.elements.iter().enumerate() {
+                for &v in tri {
+                    incident[v as usize].push(ti);
+                }
+            }
+            let mut candidate: Option<(usize, usize, [u32; 3])> = None;
+            'vertices: for (v, tris) in incident.iter().enumerate() {
+                if !boundary.contains(&(v as u32)) || constraint_vertices.contains(&(v as u32)) {
+                    continue;
+                }
+                if tris.len() == 1 {
+                    // Ear/tip boundary vertex: remove its single sliver triangle
+                    // when its two neighbours already share an interior edge.
+                    let ti = tris[0];
+                    let tri = self.elements[ti];
+                    let (a, b, c) = self.triangle_points(tri);
+                    let ang = triangle_angles_deg(a, b, c);
+                    if ang[0].min(ang[1]).min(ang[2]) >= angle_target_deg - 1e-9 {
+                        continue;
+                    }
+                    let others: Vec<u32> =
+                        tri.iter().copied().filter(|&u| u as usize != v).collect();
+                    if others.len() != 2 {
+                        continue;
+                    }
+                    let shared_count = self
+                        .elements
+                        .iter()
+                        .filter(|t| t.contains(&others[0]) && t.contains(&others[1]))
+                        .count();
+                    if shared_count != 2 {
+                        continue;
+                    }
+                    let mut trial: Vec<[u32; 3]> = Vec::with_capacity(self.elements.len() - 1);
+                    for (tj, t) in self.elements.iter().enumerate() {
+                        if tj != ti {
+                            trial.push(*t);
+                        }
+                    }
+                    if !mesh_links_are_manifold(&trial, &tri) {
+                        continue;
+                    }
+                    candidate = Some((ti, usize::MAX, [0, 0, 0]));
+                    break 'vertices;
+                }
+                if tris.len() != 2 {
+                    continue;
+                }
+                let t1 = tris[0];
+                let t2 = tris[1];
+                if t1 == t2 {
+                    continue;
+                }
+                let e1 = self.elements[t1];
+                let e2 = self.elements[t2];
+                let (a1, b1, c1) = self.triangle_points(e1);
+                let (a2, b2, c2) = self.triangle_points(e2);
+                let old_min = min_angle_deg(a1, b1, c1).min(min_angle_deg(a2, b2, c2));
+                if old_min >= angle_target_deg - 1e-9 {
+                    continue;
+                }
+                let shared: Vec<u32> = e1
+                    .iter()
+                    .copied()
+                    .filter(|&u| u as usize != v && e2.contains(&u))
+                    .collect();
+                if shared.len() != 1 {
+                    continue;
+                }
+                let x = shared[0];
+                let mut neighbors: Vec<u32> = Vec::with_capacity(3);
+                for tri in [e1, e2] {
+                    for &u in &tri {
+                        if u as usize != v && !neighbors.contains(&u) {
+                            neighbors.push(u);
+                        }
+                    }
+                }
+                if neighbors.len() != 3 {
+                    continue;
+                }
+                let ends: Vec<u32> = neighbors.iter().copied().filter(|&u| u != x).collect();
+                if ends.len() != 2 {
+                    continue;
+                }
+                let (p0, p1) = (ends[0], ends[1]);
+                let mut new_tri = [p0, x, p1];
+                let pa = self.nodes[new_tri[0] as usize];
+                let pb = self.nodes[new_tri[1] as usize];
+                let pc = self.nodes[new_tri[2] as usize];
+                let mut area = signed_area(pa, pb, pc);
+                if area.abs() <= area_eps {
+                    continue;
+                }
+                if area < 0.0 {
+                    new_tri.swap(1, 2);
+                    area = -area;
+                }
+                let _ = area;
+                let q0 = self.nodes[new_tri[0] as usize];
+                let q1 = self.nodes[new_tri[1] as usize];
+                let q2 = self.nodes[new_tri[2] as usize];
+                let new_min = min_angle_deg(q0, q1, q2);
+                if new_min <= old_min + 1e-6 {
+                    continue;
+                }
+                let mut sorted_new = new_tri;
+                sorted_new.sort_unstable();
+                let duplicate_face = self.elements.iter().enumerate().any(|(ti, tri)| {
+                    if ti == t1 || ti == t2 {
+                        return false;
+                    }
+                    let mut s = *tri;
+                    s.sort_unstable();
+                    s == sorted_new
+                });
+                if duplicate_face {
+                    continue;
+                }
+                // Validate orientation/manifoldness after the local retriangulation.
+                let mut directed: BTreeSet<(u32, u32)> = BTreeSet::new();
+                let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+                let mut valid = true;
+                for (ti, tri) in self.elements.iter().enumerate() {
+                    if ti == t1 || ti == t2 {
+                        continue;
+                    }
+                    for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        if !directed.insert(e) {
+                            valid = false;
+                            break;
+                        }
+                        *edge_counts.entry(edge_key(e.0, e.1)).or_insert(0) += 1;
+                    }
+                    if !valid {
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                for e in [
+                    (new_tri[0], new_tri[1]),
+                    (new_tri[1], new_tri[2]),
+                    (new_tri[2], new_tri[0]),
+                ] {
+                    if !directed.insert(e) {
+                        valid = false;
+                        break;
+                    }
+                    let count = edge_counts.entry(edge_key(e.0, e.1)).or_insert(0);
+                    *count += 1;
+                    if *count > 2 {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                let boundary_edges_new = [
+                    (new_tri[0], new_tri[1]),
+                    (new_tri[1], new_tri[2]),
+                    (new_tri[2], new_tri[0]),
+                ]
+                .iter()
+                .filter(|&&(a, b)| edge_counts.get(&edge_key(a, b)).copied().unwrap_or(0) == 1)
+                .count();
+                if boundary_edges_new == 0 {
+                    continue;
+                }
+                let mut trial: Vec<[u32; 3]> = Vec::with_capacity(self.elements.len() - 1);
+                for (ti, tri) in self.elements.iter().enumerate() {
+                    if ti != t1 && ti != t2 {
+                        trial.push(*tri);
+                    }
+                }
+                trial.push(new_tri);
+                if !mesh_links_are_manifold(&trial, &neighbors) {
+                    continue;
+                }
+                candidate = Some((t1, t2, new_tri));
+                break 'vertices;
+            }
+            let Some((t1, t2, new_tri)) = candidate else {
+                break;
+            };
+            let mut new_elements = Vec::with_capacity(self.elements.len() - 1);
+            for (ti, tri) in self.elements.iter().enumerate() {
+                if ti == t1 || (t2 != usize::MAX && ti == t2) {
+                    continue;
+                }
+                new_elements.push(*tri);
+            }
+            if t2 != usize::MAX {
+                new_elements.push(new_tri);
+            }
+            self.elements = new_elements;
+            removed += 1;
+        }
+        if removed > 0 {
+            self.compact_used_nodes();
+        }
+        removed
+    }
+
+    /// Collapse short boundary edges on low-angle sliver triangles into one
+    /// endpoint when the resulting local minimum angle strictly improves and
+    /// all directed-edge/manifold invariants hold. Constraint vertices are
+    /// never dropped. Returns the number of collapsed boundary edges.
+    fn collapse_boundary_slivers(&mut self, angle_target_deg: f64, area_eps: f64) -> usize {
+        let constraint_vertices = self.constraint_vertex_set();
+        let mut collapsed = 0usize;
+        let max_passes = 128usize;
+        for _ in 0..max_passes {
+            let n = self.nodes.len();
+            let boundary = self.boundary_vertex_set();
+            let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (ti, tri) in self.elements.iter().enumerate() {
+                for &v in tri {
+                    incident[v as usize].push(ti);
+                }
+            }
+            // Collect boundary edges touching a low-angle triangle.
+            let mut candidate_edges: Vec<(u32, u32)> = Vec::new();
+            for tri in &self.elements {
+                let (a, b, c) = self.triangle_points(*tri);
+                let ang = triangle_angles_deg(a, b, c);
+                if ang[0].min(ang[1]).min(ang[2]) >= angle_target_deg - 1e-9 {
+                    continue;
+                }
+                for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                    let (u, v) = if u < v { (u, v) } else { (v, u) };
+                    if boundary.contains(&u)
+                        && boundary.contains(&v)
+                        && !candidate_edges.contains(&(u, v))
+                    {
+                        candidate_edges.push((u, v));
+                    }
+                }
+            }
+            candidate_edges.sort_unstable();
+            let mut best: Option<(f64, u32, u32, Vec<[u32; 3]>)> = None;
+            for (u, v) in candidate_edges {
+                for (keep, drop) in [(u, v), (v, u)] {
+                    if constraint_vertices.contains(&drop) {
+                        continue;
+                    }
+                    if !boundary.contains(&keep) || !boundary.contains(&drop) {
+                        continue;
+                    }
+                    if incident[drop as usize].is_empty() || incident[drop as usize].len() > 8 {
+                        continue;
+                    }
+                    // Limit collapses to locally short boundary edges.
+                    let mut edge_lens: Vec<f64> = Vec::new();
+                    for ti in incident[keep as usize]
+                        .iter()
+                        .chain(incident[drop as usize].iter())
+                    {
+                        let tri = self.elements[*ti];
+                        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                            if !(a == drop && b == keep || a == keep && b == drop) {
+                                edge_lens
+                                    .push(self.nodes[a as usize].distance(self.nodes[b as usize]));
+                            }
+                        }
+                    }
+                    let mean_edge = if edge_lens.is_empty() {
+                        1.0
+                    } else {
+                        edge_lens.iter().sum::<f64>() / edge_lens.len() as f64
+                    };
+                    let collapse_len =
+                        self.nodes[keep as usize].distance(self.nodes[drop as usize]);
+                    if collapse_len > 2.0 * mean_edge.max(1e-12) {
+                        continue;
+                    }
+                    let mut new_elements: Vec<[u32; 3]> = Vec::with_capacity(self.elements.len());
+                    for tri in &self.elements {
+                        let has_drop = tri.contains(&drop);
+                        let has_keep = tri.contains(&keep);
+                        if has_drop && has_keep {
+                            continue;
+                        }
+                        if has_drop {
+                            new_elements.push([
+                                if tri[0] == drop { keep } else { tri[0] },
+                                if tri[1] == drop { keep } else { tri[1] },
+                                if tri[2] == drop { keep } else { tri[2] },
+                            ]);
+                        } else {
+                            new_elements.push(*tri);
+                        }
+                    }
+                    let mut directed: BTreeSet<(u32, u32)> = BTreeSet::new();
+                    let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+                    let mut valid = true;
+                    for tri in &new_elements {
+                        let (a, b, c) = self.triangle_points(*tri);
+                        if signed_area(a, b, c) <= area_eps {
+                            valid = false;
+                            break;
+                        }
+                        for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                            if !directed.insert(e) {
+                                valid = false;
+                                break;
+                            }
+                            let count = edge_counts.entry(edge_key(e.0, e.1)).or_insert(0);
+                            *count += 1;
+                            if *count > 2 {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid {
+                            break;
+                        }
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    let mut affected: Vec<u32> = Vec::new();
+                    for tri in &self.elements {
+                        if tri.contains(&keep) || tri.contains(&drop) {
+                            for &u in tri {
+                                if !affected.contains(&u) {
+                                    affected.push(u);
+                                }
+                            }
+                        }
+                    }
+                    if !mesh_links_are_manifold(&new_elements, &affected) {
+                        continue;
+                    }
+                    let old_local_min = incident[keep as usize]
+                        .iter()
+                        .chain(incident[drop as usize].iter())
+                        .map(|&ti| {
+                            let (a, b, c) = self.triangle_points(self.elements[ti]);
+                            let ang = triangle_angles_deg(a, b, c);
+                            ang[0].min(ang[1]).min(ang[2])
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    let new_local_min = new_elements
+                        .iter()
+                        .filter(|tri| tri.contains(&keep))
+                        .map(|tri| {
+                            let (a, b, c) = self.triangle_points(*tri);
+                            let ang = triangle_angles_deg(a, b, c);
+                            ang[0].min(ang[1]).min(ang[2])
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    if !new_local_min.is_finite() || new_local_min <= old_local_min + 1e-6 {
+                        continue;
+                    }
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_min, _, _, _)| new_local_min > *best_min + 1e-12)
+                    {
+                        best = Some((new_local_min, keep, drop, new_elements));
+                    }
+                }
+            }
+            let Some((_, keep, drop, new_elements)) = best else {
+                break;
+            };
+            let _ = (keep, drop);
+            self.elements = new_elements;
+            collapsed += 1;
+            // Compact removed reference to drop before next pass indices shift.
+            self.compact_used_nodes();
+        }
+        collapsed
+    }
+
+    /// Deterministically move free interior vertices to improve low-angle
+    /// triangles (especially boundary-adjacent slivers).
+    ///
+    /// Candidate positions are generated along the line from the vertex
+    /// toward the midpoint of the opposite edge of each incident low-angle
+    /// triangle (and toward the neighbour centroid), then accepted only if
+    /// every incident triangle stays strictly CCW and the local minimum angle
+    /// strictly increases. Boundary and constraint vertices stay locked.
+    fn improve_sliver_angles(
+        &mut self,
+        angle_target_deg: f64,
+        area_eps: f64,
+        max_passes: usize,
+    ) -> usize {
+        let n = self.nodes.len();
+        if n == 0 || self.elements.is_empty() {
+            return 0;
+        }
+        let boundary = self.boundary_vertex_set();
+        let constraint_vertices = self.constraint_vertex_set();
+        let boundary_segments: Vec<BoundarySegment> = self
+            .boundary_edges()
+            .into_iter()
+            .map(|(a, b)| BoundarySegment {
+                a: self.nodes[a as usize],
+                b: self.nodes[b as usize],
+            })
+            .collect();
+        let boundary_tree = if boundary_segments.is_empty() {
+            None
+        } else {
+            Some(RTree::bulk_load(boundary_segments))
+        };
+        let mut total_moved = 0usize;
+        let alphas = [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.45];
+        for _ in 0..max_passes.max(1) {
+            let has_low = self.elements.iter().any(|tri| {
+                let (a, b, c) = self.triangle_points(*tri);
+                let ang = triangle_angles_deg(a, b, c);
+                ang[0].min(ang[1]).min(ang[2]) < angle_target_deg - 1e-9
+            });
+            if !has_low {
+                break;
+            }
+            let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for (ti, tri) in self.elements.iter().enumerate() {
+                for &v in tri {
+                    incident[v as usize].push(ti);
+                }
+            }
+            let mut moved_pass = 0usize;
+            for (v, incident_v) in incident.iter().enumerate() {
+                if boundary.contains(&(v as u32))
+                    || constraint_vertices.contains(&(v as u32))
+                    || incident_v.is_empty()
+                {
+                    continue;
+                }
+                let old_pos = self.nodes[v];
+                let mut old_min = f64::INFINITY;
+                let mut bad_tris: Vec<usize> = Vec::new();
+                for &ti in incident_v {
+                    let (a, b, c) = self.triangle_points(self.elements[ti]);
+                    let ang = triangle_angles_deg(a, b, c);
+                    let m = ang[0].min(ang[1]).min(ang[2]);
+                    old_min = old_min.min(m);
+                    if m < angle_target_deg - 1e-9 {
+                        bad_tris.push(ti);
+                    }
+                }
+                if bad_tris.is_empty() {
+                    continue;
+                }
+                let mut neighbors: Vec<u32> = Vec::new();
+                for &ti in incident_v {
+                    for &u in &self.elements[ti] {
+                        if u as usize != v && !neighbors.contains(&u) {
+                            neighbors.push(u);
+                        }
+                    }
+                }
+                if neighbors.is_empty() {
+                    continue;
+                }
+                neighbors.sort_unstable();
+                let mean_len = neighbors
+                    .iter()
+                    .map(|&u| old_pos.distance(self.nodes[u as usize]))
+                    .sum::<f64>()
+                    / neighbors.len() as f64;
+                if mean_len <= 0.0 {
+                    continue;
+                }
+                let mut candidates: Vec<Point> = Vec::new();
+                for &ti in &bad_tris {
+                    let opp: Vec<u32> = self.elements[ti]
+                        .iter()
+                        .copied()
+                        .filter(|&u| u as usize != v)
+                        .collect();
+                    if opp.len() != 2 {
+                        continue;
+                    }
+                    let mid = self.nodes[opp[0] as usize].midpoint(self.nodes[opp[1] as usize]);
+                    for alpha in alphas {
+                        candidates.push(Point::new(
+                            old_pos.x + alpha * (mid.x - old_pos.x),
+                            old_pos.y + alpha * (mid.y - old_pos.y),
+                        ));
+                    }
+                }
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                for &u in &neighbors {
+                    sx += self.nodes[u as usize].x;
+                    sy += self.nodes[u as usize].y;
+                }
+                let mean_pt = Point::new(sx / neighbors.len() as f64, sy / neighbors.len() as f64);
+                for alpha in [0.25, 0.50] {
+                    candidates.push(Point::new(
+                        old_pos.x + alpha * (mean_pt.x - old_pos.x),
+                        old_pos.y + alpha * (mean_pt.y - old_pos.y),
+                    ));
+                }
+                let mut best: Option<(f64, Point)> = None;
+                for cand in candidates {
+                    if self.nodes[v].distance(cand) <= 1e-12 {
+                        continue;
+                    }
+                    let min_neighbor = neighbors
+                        .iter()
+                        .map(|&u| cand.distance(self.nodes[u as usize]))
+                        .fold(f64::INFINITY, f64::min);
+                    if min_neighbor < 0.20 * mean_len {
+                        continue;
+                    }
+                    if let Some(tree) = boundary_tree.as_ref() {
+                        let clear = tree
+                            .nearest_neighbor(&[cand.x, cand.y])
+                            .map_or(f64::INFINITY, |seg| {
+                                point_segment_distance(cand, seg.a, seg.b)
+                            });
+                        if clear < 0.08 * mean_len {
+                            continue;
+                        }
+                    }
+                    self.nodes[v] = cand;
+                    let mut valid = true;
+                    let mut new_min = f64::INFINITY;
+                    for &ti in incident_v {
+                        let (a, b, c) = self.triangle_points(self.elements[ti]);
+                        if signed_area(a, b, c) <= area_eps {
+                            valid = false;
+                            break;
+                        }
+                        let ang = triangle_angles_deg(a, b, c);
+                        new_min = new_min.min(ang[0].min(ang[1]).min(ang[2]));
+                    }
+                    self.nodes[v] = old_pos;
+                    if valid
+                        && new_min.is_finite()
+                        && new_min > old_min + 1e-6
+                        && best
+                            .as_ref()
+                            .is_none_or(|(best_min, _)| new_min > *best_min + 1e-12)
+                    {
+                        best = Some((new_min, cand));
+                    }
+                }
+                if let Some((_, pos)) = best {
+                    self.nodes[v] = pos;
+                    moved_pass += 1;
+                }
+            }
+            total_moved += moved_pass;
+            if moved_pass == 0 {
+                break;
+            }
+        }
+        total_moved
+    }
+
     fn boundary_vertex_set(&self) -> BTreeSet<u32> {
         let mut set = BTreeSet::new();
         for (a, b) in self.boundary_edges() {
@@ -2169,6 +2764,91 @@ fn median_sorted(values: &[f64]) -> f64 {
     } else {
         0.5 * (values[n / 2 - 1] + values[n / 2])
     }
+}
+
+fn mesh_links_are_manifold(elements: &[[u32; 3]], vertices: &[u32]) -> bool {
+    let mut directed: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for tri in elements {
+        for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            if !directed.insert(e) {
+                return false;
+            }
+            let c = edge_counts.entry(edge_key(e.0, e.1)).or_insert(0);
+            *c += 1;
+            if *c > 2 {
+                return false;
+            }
+        }
+    }
+    for &v in vertices {
+        let tris: Vec<usize> = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, tri)| tri.contains(&v))
+            .map(|(i, _)| i)
+            .collect();
+        if tris.is_empty() {
+            continue;
+        }
+        let mut local: BTreeMap<u32, usize> = BTreeMap::new();
+        for &ti in &tris {
+            for &u in &elements[ti] {
+                if u != v {
+                    *local.entry(u).or_insert(0) += 1;
+                }
+            }
+        }
+        let boundary: Vec<u32> = local
+            .iter()
+            .filter(|(_, &c)| c == 1)
+            .map(|(&u, _)| u)
+            .collect();
+        if !boundary.is_empty() && boundary.len() != 2 {
+            return false;
+        }
+        if boundary.len() == 2 {
+            let mut out_deg = 0usize;
+            let mut in_deg = 0usize;
+            for &u in &boundary {
+                if directed.contains(&(v, u)) {
+                    out_deg += 1;
+                }
+                if directed.contains(&(u, v)) {
+                    in_deg += 1;
+                }
+            }
+            if out_deg != 1 || in_deg != 1 {
+                return false;
+            }
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); tris.len()];
+        for i in 0..tris.len() {
+            for j in (i + 1)..tris.len() {
+                let ti = elements[tris[i]];
+                let tj = elements[tris[j]];
+                if ti.iter().any(|&a| a != v && tj.contains(&a)) {
+                    adj[i].push(j);
+                    adj[j].push(i);
+                }
+            }
+        }
+        let mut seen = vec![false; tris.len()];
+        let mut stack = vec![0usize];
+        seen[0] = true;
+        while let Some(i) = stack.pop() {
+            for &j in &adj[i] {
+                if !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        if seen.iter().any(|&s| !s) {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]

@@ -643,6 +643,11 @@ fn resample_boundary(
     let mut points: Vec<Point> = Vec::new();
     let mut constraints: Vec<[usize; 2]> = Vec::new();
     let mut filter_polygons: Vec<Polygon> = Vec::with_capacity(domain.polygons.len());
+    let coord_scale = domain
+        .bbox()
+        .map(|b| b.width().max(b.height()).max(1.0))
+        .unwrap_or(1.0);
+    let mut seen_points: BTreeMap<(i64, i64), Vec<Point>> = BTreeMap::new();
     for poly in &domain.polygons {
         // Drop water components too small to hold even a single element at
         // their local target spacing (tiny DEM ponds, isolated wet pixels).
@@ -665,6 +670,9 @@ fn resample_boundary(
                 "exterior boundary ring resampled to an invalid or self-intersecting ring".into(),
             ));
         }
+        if ring_area(&exterior) < 0.25 * h_poly * h_poly {
+            continue;
+        }
         // Drop sub-grid holes and holes separated from the exterior/other
         // islands by less than 20% of the local target spacing. Such gaps
         // cannot be meshed without sliver triangles; dropping the hole treats
@@ -684,7 +692,7 @@ fn resample_boundary(
                 .fold(Point::new(0.0, 0.0), |acc, p| acc.add(*p))
                 .scale(1.0 / merged.len() as f64);
             let h_here = sample_size(size, centroid, fallback, min_size) * fill_factor;
-            if ring_area(&merged) < 0.01 * h_here * h_here {
+            if ring_area(&merged) < 0.25 * h_here * h_here {
                 continue;
             }
             let min_gap = merged
@@ -703,12 +711,21 @@ fn resample_boundary(
             insert_ring_segments(&mut proximity_tree, &merged);
             kept_holes.push(merged);
         }
-        let mut rings_to_emit: Vec<&[Point]> = Vec::with_capacity(1 + kept_holes.len());
-        rings_to_emit.push(&exterior);
-        for hole in &kept_holes {
-            rings_to_emit.push(hole);
+        let mut rings_to_emit: Vec<Vec<Point>> = Vec::with_capacity(1 + kept_holes.len());
+        rings_to_emit.push(exterior);
+        rings_to_emit.extend(kept_holes);
+        for ring in &mut rings_to_emit {
+            dedup_ring_points(
+                ring,
+                &mut seen_points,
+                size,
+                fallback,
+                min_size,
+                fill_factor,
+                coord_scale,
+            );
         }
-        for ring in rings_to_emit {
+        for ring in &rings_to_emit {
             let ring_start = points.len();
             points.extend_from_slice(ring);
             let ring_end = points.len();
@@ -717,9 +734,69 @@ fn resample_boundary(
             }
             constraints.push([ring_end - 1, ring_start]);
         }
-        filter_polygons.push(Polygon::new(exterior, kept_holes));
+        filter_polygons.push(Polygon::new(
+            rings_to_emit[0].clone(),
+            rings_to_emit[1..].to_vec(),
+        ));
     }
     Ok((points, constraints, MultiPolygon::new(filter_polygons)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dedup_ring_points(
+    ring: &mut [Point],
+    seen: &mut BTreeMap<(i64, i64), Vec<Point>>,
+    size: &dyn SizeFn,
+    fallback: f64,
+    min_size: f64,
+    fill_factor: f64,
+    coord_scale: f64,
+) {
+    let dup_tol = 1e-9 * coord_scale.max(1.0);
+    let cell = dup_tol.max(1e-12);
+    let n = ring.len();
+    if n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let mut p = ring[i];
+        for _ in 0..16 {
+            let cx = (p.x / cell).round() as i64;
+            let cy = (p.y / cell).round() as i64;
+            let mut collision = false;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(existing) = seen.get(&(cx + dx, cy + dy)) {
+                        for q in existing {
+                            if q.distance(p) <= dup_tol {
+                                collision = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            if !collision {
+                break;
+            }
+            let next = ring[(i + 1) % n];
+            let prev = ring[(i + n - 1) % n];
+            let step =
+                (1e-4 * sample_size(size, p, fallback, min_size) * fill_factor).max(10.0 * dup_tol);
+            let dir = if p.distance(next) > 1e-12 {
+                next.sub(p).scale(1.0 / p.distance(next))
+            } else if p.distance(prev) > 1e-12 {
+                prev.sub(p).scale(1.0 / p.distance(prev))
+            } else {
+                Point::new(1.0, 0.0)
+            };
+            p = p.add(dir.scale(step));
+        }
+        ring[i] = p;
+        let cx = (p.x / cell).round() as i64;
+        let cy = (p.y / cell).round() as i64;
+        seen.entry((cx, cy)).or_default().push(p);
+    }
 }
 
 fn resample_constraint(
@@ -1100,11 +1177,21 @@ fn triangulate(
         })
         .collect();
     if !missing_pairs.is_empty() {
+        let details: Vec<String> = missing_pairs
+            .iter()
+            .take(4)
+            .map(|&[a, b]| {
+                format!(
+                    "[{a},{b}] ({:.3},{:.3})->({:.3},{:.3})",
+                    points[a].x, points[a].y, points[b].x, points[b].y
+                )
+            })
+            .collect();
         return Err(MeshError::Meshing(format!(
-            "constrained Delaunay dropped or split {} of {} boundary constraints; first pairs: {:?}; num_constraints={}",
+            "constrained Delaunay dropped or split {} of {} boundary constraints; first pairs: {}; num_constraints={}",
             missing_pairs.len(),
             constraints.len(),
-            &missing_pairs[..missing_pairs.len().min(6)],
+            details.join("; "),
             cdt.num_constraints()
         )));
     }

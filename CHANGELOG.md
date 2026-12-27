@@ -49,6 +49,10 @@ All notable changes to `oceanmesh-rs` are documented in this file.
   boundaries, FV optimization, and `rx0` smoothing; benchmark preset
   `merak_port` added to `benchmarks/run_topobathy_benchmark.py`.
 
+- Topobathy blending now protects valid negative offshore bathymetry from DEMNAS sea-fill (`0.0`/near-zero) and prevents coarse positive bathy land-bleed from fusing narrow islands/channels; wet-domain mesh nodes are clamped to `z <= 0.0` when `contour_level <= 0` or for vector water domains, while explicit wetting/drying domains (`contour_level > 0`) retain positive overland elevations.
+- `GeoData.from_files(..., raster_windows=...)` supports local finer working windows (e.g. `0.0001°` / ~11 m around a port/channel) on top of the regional raster mosaic within `max_raster_pixels`, including per-window `simplify_tolerance` and source overrides; hybrid `land_path` + topobathy domains work without shoreline land spikes.
+- Deterministic cleanup now removes boundary slivers via boundary ear/low-valence removal, short boundary-edge collapses, and boundary-aware interior vertex optimization with vertex-link manifold checks; touching water-polygon boundary vertices are de-duplicated during resampling, recovering `min_angle >= 20°` on the Merak Port transition while keeping breakwater constraints locked.
+
 ### Changed
 
 - Sub-grid water components (tiny contour ponds/islets) are dropped during

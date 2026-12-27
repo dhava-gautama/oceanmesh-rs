@@ -624,6 +624,11 @@ class Mesh:
             finite = z[np.isfinite(z)]
             fallback = float(np.mean(finite)) if len(finite) else 0.0
             z = np.where(np.isfinite(z), z, fallback)
+        if source.contour_level is None or source.contour_level <= 0.0:
+            # Water-domain meshes must not carry positive land heights on wet
+            # nodes from shoreline blending; overland wetting/drying domains
+            # (contour_level > 0) keep their positive elevations.
+            z = np.minimum(z, 0.0)
         self.set_z(z)
 
     def assign_nodestrings(

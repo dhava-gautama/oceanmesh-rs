@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-12-27T13:11:12Z",
+    "timestamp_utc": "2026-12-27T15:14:24Z",
     "os": "Linux",
     "os_release": "6.6.114.1-microsoft-standard-WSL2",
     "architecture": "x86_64",
@@ -22,6 +22,23 @@
         "demnas_sources": 49,
         "batnas_sources": 4,
         "raster_resolution_deg": 0.00035,
+        "raster_windows": [
+          {
+            "bbox": [
+              105.965,
+              -5.955,
+              106.02,
+              -5.91
+            ],
+            "resolution": 0.0001,
+            "sources": [
+              "DEMNAS_1110-22_v1.0.tif",
+              "DEMNAS_1110-31_v1.0.tif",
+              "BATNAS_105E-110E_10S-05S_MSL_v1.6.tif"
+            ],
+            "simplify_tolerance": 5e-05
+          }
+        ],
         "contour_level_m": 0.0
       },
       "bbox_lonlat": [
@@ -39,72 +56,73 @@
         "max_iter": 16,
         "seed": 42,
         "max_rx0": 0.25,
-        "smooth_iter": 400
+        "smooth_iter": 400,
+        "fine_raster_resolution_deg": 0.0001
       },
       "timings_s": {
-        "geodata": 3.9624459120677784,
-        "edgefx": 0.808470894000493,
-        "meshgen": 1.8978474580217153,
-        "bathymetry_smoothing": 0.17982658999972045,
-        "io_three_formats": 0.029757339041680098,
-        "total_wall": 6.878348193131387
+        "geodata": 5.592798522906378,
+        "edgefx": 0.8290676770266145,
+        "meshgen": 1.8098886969964951,
+        "bathymetry_smoothing": 0.16581395303364843,
+        "io_three_formats": 0.02929910400416702,
+        "total_wall": 8.426867953967303
       },
-      "meshgen_wall_s": 1.8978474580217153,
-      "throughput_elements_per_s": 16362.221246363568,
-      "peak_rss_mb": 163.40625,
-      "io_total_mb": 5.508843,
+      "meshgen_wall_s": 1.8098886969964951,
+      "throughput_elements_per_s": 16898.276701077837,
+      "peak_rss_mb": 172.0546875,
+      "io_total_mb": 5.42961,
       "mesh": {
-        "n_nodes": 16870,
-        "n_elements": 31053,
+        "n_nodes": 16877,
+        "n_elements": 30584,
         "n_open_nodestrings": 3,
-        "n_land_nodestrings": 17,
+        "n_land_nodestrings": 28,
         "open_boundary_labels": [],
-        "z_min_m": -151.98264811476852,
-        "z_max_m": 79.97694472371097,
-        "size_min_m": 60.000273502729875,
-        "size_max_m": 2844.0658560493694
+        "z_min_m": -149.59669400115098,
+        "z_max_m": 0.0,
+        "size_min_m": 60.000239557420485,
+        "size_max_m": 2794.642725688314
       },
       "quality": {
-        "n_nodes": 16870,
-        "n_elements": 31053,
-        "n_nodestrings": 20,
-        "total_area": 717535579.0136966,
-        "min_area": 678.5814763983645,
-        "max_area": 704059.7618572396,
-        "min_angle_deg": 23.694875497935026,
-        "median_min_angle_deg": 49.451331872982514,
-        "max_angle_deg": 123.6812414370367,
-        "mean_quality": 0.9488911744824757,
-        "min_quality": 0.554425175510757,
-        "median_quality": 0.9637854762574447,
-        "max_aspect_ratio": 4.0317224683415995,
-        "mean_skewness": 0.18354174350785135,
-        "max_skewness": 0.6050854083677495,
+        "n_nodes": 16877,
+        "n_elements": 30584,
+        "n_nodestrings": 31,
+        "total_area": 723841791.1456759,
+        "min_area": 589.1944551025008,
+        "max_area": 774996.7268035796,
+        "min_angle_deg": 21.333728612462597,
+        "median_min_angle_deg": 49.32103304411811,
+        "max_angle_deg": 123.72439570781312,
+        "mean_quality": 0.9462836226524611,
+        "min_quality": 0.5492967165190032,
+        "median_quality": 0.9629864109791633,
+        "max_aspect_ratio": 4.0716682189266455,
+        "mean_skewness": 0.18733722710443038,
+        "max_skewness": 0.6444378564589568,
         "cfl_min": null,
         "cfl_max": null,
-        "rx0": 0.2500000000008535,
-        "rx0_max": 0.2500000000008535,
-        "rx0_mean": 0.0678889393932161,
-        "cfl_dt": 1.1271193371628316,
-        "obtuse_count": 2,
-        "obtuse_fraction": 6.440601552184974e-05,
-        "fv_orthogonality_mean_deg": 4.439753599807901,
-        "fv_orthogonality_max_deg": 36.97187854589958,
-        "fv_circumcenter_offset_mean": 0.07889902757623196,
+        "rx0": 0.25000000000085887,
+        "rx0_max": 0.25000000000085887,
+        "rx0_mean": 0.06838594904560837,
+        "cfl_dt": 1.1754693034793677,
+        "obtuse_count": 7,
+        "obtuse_fraction": 0.00022887784462464033,
+        "fv_orthogonality_mean_deg": 4.555423664806079,
+        "fv_orthogonality_max_deg": 49.75782249521163,
+        "fv_circumcenter_offset_mean": 0.08062662178903733,
         "fv_circumcenter_offset_max": 0.42192831321655905
       },
       "bathymetry_smoothing": {
-        "iterations": 380,
-        "initial_rx0": 0.9993311583990246,
-        "final_rx0": 0.2500000000008535,
+        "iterations": 352,
+        "initial_rx0": 0.9985177086907725,
+        "final_rx0": 0.25000000000085887,
         "converged": true,
-        "max_change_m": 31.848180823253152
+        "max_change_m": 31.76484755571235
       },
       "validation": {
         "valid": true,
         "errors": [],
-        "n_boundary_loops": 15,
-        "n_components": 4
+        "n_boundary_loops": 26,
+        "n_components": 13
       }
     },
     {
@@ -115,6 +133,23 @@
         "demnas_sources": 49,
         "batnas_sources": 4,
         "raster_resolution_deg": 0.0005,
+        "raster_windows": [
+          {
+            "bbox": [
+              105.962,
+              -5.962,
+              106.02,
+              -5.908
+            ],
+            "resolution": 0.0001,
+            "sources": [
+              "DEMNAS_1110-22_v1.0.tif",
+              "DEMNAS_1110-31_v1.0.tif",
+              "BATNAS_105E-110E_10S-05S_MSL_v1.6.tif"
+            ],
+            "simplify_tolerance": 5e-05
+          }
+        ],
         "contour_level_m": 0.0
       },
       "bbox_lonlat": [
@@ -133,6 +168,7 @@
         "seed": 42,
         "max_rx0": 0.25,
         "smooth_iter": 400,
+        "fine_raster_resolution_deg": 0.0001,
         "nested_patches": 2,
         "port_h_target_m": 35.0,
         "port_buffer_m": 500.0,
@@ -141,98 +177,98 @@
         "fv_iterations": 6
       },
       "timings_s": {
-        "geodata": 6.230771658942103,
-        "edgefx": 0.5043373480439186,
-        "meshgen": 1.0927906460128725,
-        "bathymetry_smoothing": 0.026268782909028232,
-        "io_three_formats": 0.010061325039714575,
-        "total_wall": 7.971785217989236,
-        "fv_optimize_and_resample": 0.10755545704159886
+        "geodata": 8.048673424986191,
+        "edgefx": 0.48894264502450824,
+        "meshgen": 3.2121674839872867,
+        "bathymetry_smoothing": 0.034358066972345114,
+        "io_three_formats": 0.010734513984061778,
+        "total_wall": 11.916988710872829,
+        "fv_optimize_and_resample": 0.12211257591843605
       },
-      "meshgen_wall_s": 1.0927906460128725,
-      "throughput_elements_per_s": 9338.476713022479,
-      "peak_rss_mb": 250.9609375,
-      "io_total_mb": 1.709224,
+      "meshgen_wall_s": 3.2121674839872867,
+      "throughput_elements_per_s": 3415.1394828213815,
+      "peak_rss_mb": 257.859375,
+      "io_total_mb": 1.821199,
       "mesh": {
-        "n_nodes": 5487,
-        "n_elements": 10205,
+        "n_nodes": 5891,
+        "n_elements": 10970,
         "n_open_nodestrings": 6,
-        "n_land_nodestrings": 9,
+        "n_land_nodestrings": 14,
         "open_boundary_labels": [
           "east_banten_bay",
           "north_java_sea",
           "south_sunda_strait",
           "west_sunda_strait"
         ],
-        "z_min_m": -139.93366775662741,
-        "z_max_m": 52.042862624643675,
+        "z_min_m": -139.933676246665,
+        "z_max_m": 0.0,
         "size_min_m": 35.0,
-        "size_max_m": 2800.0000000000005
+        "size_max_m": 2800.0
       },
       "quality": {
-        "n_nodes": 5487,
-        "n_elements": 10205,
-        "n_nodestrings": 15,
-        "total_area": 2415660838.931232,
-        "min_area": 308.3198127644363,
-        "max_area": 3641933.8440688876,
-        "min_angle_deg": 14.9387403567485,
-        "median_min_angle_deg": 49.157745867695084,
-        "max_angle_deg": 135.03688418219892,
-        "mean_quality": 0.9410753309497452,
-        "min_quality": 0.4056245935522046,
-        "median_quality": 0.9625942554174373,
-        "max_aspect_ratio": 5.436314696011903,
-        "mean_skewness": 0.19767338004192328,
-        "max_skewness": 0.7510209940541918,
+        "n_nodes": 5891,
+        "n_elements": 10970,
+        "n_nodestrings": 20,
+        "total_area": 2435376746.638561,
+        "min_area": 244.89149361396127,
+        "max_area": 3621359.219866986,
+        "min_angle_deg": 20.07213142323842,
+        "median_min_angle_deg": 49.14620746310385,
+        "max_angle_deg": 122.46643761138453,
+        "mean_quality": 0.9416794330794691,
+        "min_quality": 0.5225617673186935,
+        "median_quality": 0.9626021594015572,
+        "max_aspect_ratio": 4.122193319009685,
+        "mean_skewness": 0.1966243256373956,
+        "max_skewness": 0.6654644762793597,
         "cfl_min": null,
         "cfl_max": null,
-        "rx0": 0.25000000000088857,
-        "rx0_max": 0.25000000000088857,
-        "rx0_mean": 0.0798719793631529,
-        "cfl_dt": 1.4306252654745741,
-        "obtuse_count": 15,
-        "obtuse_fraction": 0.0014698677119059284,
-        "fv_orthogonality_mean_deg": 4.220040105173306,
-        "fv_orthogonality_max_deg": 53.799170325558336,
-        "fv_circumcenter_offset_mean": 0.08072774690148174,
-        "fv_circumcenter_offset_max": 0.5670639061134818
+        "rx0": 0.2500000000009854,
+        "rx0_max": 0.2500000000009854,
+        "rx0_mean": 0.08029446927619158,
+        "cfl_dt": 1.4110062365522893,
+        "obtuse_count": 2,
+        "obtuse_fraction": 0.00018231540565177758,
+        "fv_orthogonality_mean_deg": 4.120039998477731,
+        "fv_orthogonality_max_deg": 46.05599522566188,
+        "fv_circumcenter_offset_mean": 0.08036493407637983,
+        "fv_circumcenter_offset_max": 0.40690005765085535
       },
       "bathymetry_smoothing": {
-        "iterations": 188,
-        "initial_rx0": 0.9985585714647052,
-        "final_rx0": 0.25000000000088857,
+        "iterations": 215,
+        "initial_rx0": 0.9933920622554667,
+        "final_rx0": 0.2500000000009854,
         "converged": true,
-        "max_change_m": 77.66743494705483
+        "max_change_m": 70.27620100129224
       },
       "validation": {
         "valid": true,
         "errors": [],
-        "n_boundary_loops": 7,
-        "n_components": 1
+        "n_boundary_loops": 12,
+        "n_components": 4
       },
       "fv_optimize": {
         "iterations": 6,
-        "flips": 8,
-        "smoothed_moves": 6149,
-        "obtuse_before": 29,
-        "obtuse_after": 15,
-        "min_angle_before_deg": 14.9387403567485,
-        "min_angle_after_deg": 14.9387403567485,
-        "orthogonality_mean_before_deg": 4.634117648075874,
-        "orthogonality_mean_after_deg": 4.220040105173306,
-        "orthogonality_max_before_deg": 53.799170325558336,
-        "orthogonality_max_after_deg": 53.799170325558336
+        "flips": 6,
+        "smoothed_moves": 6460,
+        "obtuse_before": 12,
+        "obtuse_after": 2,
+        "min_angle_before_deg": 20.45498810009712,
+        "min_angle_after_deg": 20.07213142323842,
+        "orthogonality_mean_before_deg": 4.555761095582622,
+        "orthogonality_mean_after_deg": 4.120039998477731,
+        "orthogonality_max_before_deg": 48.72901887191049,
+        "orthogonality_max_after_deg": 46.05599522566188
       },
       "nested": {
         "n_patches": 2,
         "patches": [
           {
             "bbox": [
-              1344.3914425767289,
-              -6858.535203911071,
-              29880.658341435337,
-              21230.7195140337
+              1892.793798397899,
+              -6310.132848089901,
+              29332.255985614167,
+              20682.31715821253
             ],
             "spacing_m": 35.0,
             "kind": "refinement",
@@ -243,7 +279,7 @@
               -26723.08485017783,
               -9680.838669834073,
               32922.473655016554,
-              27646.2766593023
+              27646.229483110255
             ],
             "spacing_m": 140.0,
             "kind": "refinement",

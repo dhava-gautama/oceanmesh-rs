@@ -28,7 +28,8 @@ GeoData.from_files(
     topo_positive_down=False,
     topo_scale=1.0,
     topo_offset=0.0,
-    raster_resolution=None,    # working grid spacing in degrees; auto <= max_raster_pixels
+    raster_resolution=None,    # regional working grid spacing (deg); auto <= max_raster_pixels
+    raster_windows=None,       # finer local windows: dicts {bbox, resolution, [topo_path, bathy_path, simplify_tolerance]}
     max_raster_pixels=4_000_000,
     blend_level=0.0,           # topobathy smoothstep centre (m elevation)
     blend_half_width=2.0,      # topobathy smoothstep half-width (m)
@@ -56,7 +57,9 @@ GeoData.from_planar(
 ) -> GeoData
 ```
 
-``bathy_path`` and ``topo_path`` accept a single GeoTIFF/VRT, a directory of tiles, a glob, or a list of paths. Reads are windowed per tile with overview decimation; coarser sources fill the grid first and finer sources overwrite overlaps (for example DEMNAS over BATNAS in the intertidal/nearshore band). When ``contour_level`` is set, ``land_path`` is not used and the domain is extracted as the region where the blended elevation is ``<= contour_level`` (``0.0`` m for shoreline/port domains, ``+10.0`` m for overland wetting/drying). ``topo_path`` blends smoothly into ``bathy_path`` over ``blend_level ± blend_half_width``; nodata in either source falls back to the other.
+``bathy_path`` and ``topo_path`` accept a single GeoTIFF/VRT, a directory of tiles, a glob, or a list of paths. Reads are windowed per tile with overview decimation; coarser sources fill the grid first and finer sources overwrite overlaps (for example DEMNAS over BATNAS in the intertidal/nearshore band). When ``contour_level`` is set, ``land_path`` is not used and the domain is extracted as the region where the blended elevation is ``<= contour_level`` (``0.0`` m for shoreline/port domains, ``+10.0`` m for overland wetting/drying). ``topo_path`` and ``bathy_path`` are merged so topographic sea-fill (``0.0`` / near-zero) never overwrites valid negative bathymetry, while coarse positive bathy land-bleed cannot turn DEMNAS water into land; above ``blend_level`` a one-sided smoothstep over ``blend_half_width`` blends into positive topographic heights. Nodata in either source falls back to the other.
+
+``raster_windows`` accepts one or more local refinement windows as dicts with ``bbox``, ``resolution``, and optional ``topo_path``/``bathy_path`` overrides and ``simplify_tolerance`` (or ``(bbox, resolution)`` tuples). Windows are read/blended independently inside ``max_raster_pixels``; contour extraction replaces the coarse domain inside each window with the fine contour, and node elevation sampling selects the finest window covering a point before falling back to the regional mosaic. This supports e.g. ``0.0001°`` (~11 m) port/channel working resolution inside a large regional box while keeping the regional grid coarse. Hybrid ``land_path`` (vector coastline) + ``topo_path``/``bathy_path`` domains are supported too; wet-domain mesh nodes are clamped to ``z <= 0.0`` when ``contour_level`` is ``None`` or ``<= 0.0``, while explicit wetting/drying domains (``contour_level > 0``) retain positive overland elevations.
 
 ``constraints`` accepts internal hard-constraint polylines as NumPy ``(n, 2)`` arrays, Shapely geometries, GeoJSON strings/dicts, ``ConstraintLine(points, tag="constraint", crs=None)`` objects, or dicts with ``geometry``, ``tag``/``group``, and optional ``crs``. In ``from_files`` coordinates default to WGS84 lon/lat and are projected with the domain CRS; if a constraint supplies a non-WGS84 ``crs`` it is reprojected from that CRS. In ``from_planar`` constraints are metric unless a ``crs`` is supplied together with ``projection=...``. Constraint polylines must lie strictly inside the water domain and cannot intersect each other, the domain boundary, or themselves; closed rings are detected when the first point is repeated at the end.
 
@@ -77,7 +80,8 @@ Properties and methods:
 | `constraints_flat` | flattened `(flat_coords, tag)` pairs passed to the Rust mesher |
 | `has_elevation` | whether source elevation/bathymetry is attached |
 | `contour_level` | elevation contour used for the domain, or `None` for land-polygon domains |
-| `raster_resolution_deg` | working raster grid spacing in degrees, or `None` for vector-only domains |
+| `raster_resolution_deg` | regional working raster grid spacing in degrees, or `None` for vector-only domains |
+| `raster_windows` | metadata for local fine raster windows (`bbox`, `resolution`, `sources`, `simplify_tolerance`) |
 | `to_metric(points_lonlat)`, `to_lonlat(points_m)` | coordinate conversion |
 | `sample_elevation(points_m, fill=np.nan)` | bilinear bed-elevation sample |
 | `elevation_grid(grid)` | resample elevation onto a `_core.SizeGrid` |
@@ -106,7 +110,7 @@ from oceanmesh_rs.rasters import (
 | `source_min_resolution_deg(source)` | Smallest pixel size (degrees) across source tiles. |
 | `read_raster_mosaic(source, bbox, *, target_resolution=None, max_pixels=4_000_000, band=1, positive_down=False, scale=1.0, offset=0.0, resampling="average")` | Read a north-up lon/lat mosaic for `bbox` using per-tile `rasterio.windows.from_bounds` reads and `out_shape` decimation (GDAL overviews when present). Auto resolution is `max(sqrt(area / max_pixels), min_source_res)`. COG/GeoTIFF files with missing CRS are treated as EPSG:4326 when bounds look geographic; other CRSs are warped to EPSG:4326. Returns a `RasterMosaic`. |
 | `RasterMosaic` | Dataclass with `values` (float64, NaN nodata, shape `(ny, nx)`), `bounds`, `transform`, `resolution`, `crs`, source basenames, and `decimation`. |
-| `blend_topobathy(topo, bathy, *, blend_level=0.0, blend_half_width=2.0)` | Smoothstep blend of a topographic mosaic with offshore bathymetry on the same grid; nodata falls back to the other source. |
+| `blend_topobathy(topo, bathy, *, blend_level=0.0, blend_half_width=2.0)` | Seam-safe merge on a shared grid: near-zero/negative topography uses valid negative bathymetry; positive/land-bleed bathymetry falls back to topographic water elevation; above `blend_level` a one-sided smoothstep blends toward topographic land heights; nodata falls back to the other source. |
 | `contour_water_geometry(mosaic, contour_level, bbox, *, simplify_tolerance=0.0, min_area=0.0)` | Return a lon/lat water/inundation polygon (or multipolygon) where `values <= contour_level`, clipped to `bbox`, with optional simplification and small-polygon filtering. |
 
 `rasterio` reads are bounded to the requested `bbox`; combined with `max_raster_pixels` (default 4 million) and the explicit `raster_resolution` argument in `GeoData.from_files`, multi-gigabyte DEM tile collections stay within a few hundred MB of RAM. See `examples/merak_anyer_demnas.py` and `tests/test_rasters.py`.
@@ -214,11 +218,11 @@ mesh = meshgen.generate(title=None, progress=None)   # alias: .run()
 
 Generation stages:
 
-1. Resample exterior/hole rings at local size spacing; merge sub-grid boundary slivers, remove acute needles/self-approaches, and drop sub-grid islands/gaps plus tiny separate water components smaller than `0.25 * h^2`. The filter domain is built from the exact simplified rings used as CDT constraints.
+1. Resample exterior/hole rings at local size spacing (using the local nested size-function lookup inside refinement patches); merge sub-grid boundary slivers, remove acute needles/self-approaches, drop sub-grid islands/gaps plus separate water components smaller than `0.25 * h^2`, and deterministically nudge coincident vertices shared by touching water polygons so CDT constraints stay exact. The filter domain is built from the exact simplified rings used as CDT constraints.
 2. Resample `GeoData` internal hard-constraint polylines at local size spacing, validate that they lie strictly inside water and do not intersect, and append them as CDT constraint edges with tagged `ConstraintGroup` metadata. Constraint nodes are locked on their polylines; interior nodes are kept clear of constraints and the domain boundary.
 3. Estimate the interior node count from water area and local sizing; place seedable adaptive Poisson-disk nodes (`SplitMix64`), and apply the local projection scale factor `k(x, y)` (`h_projected = h * k`) when the domain has a geographic projection.
 4. Repeat constrained Delaunay triangulation (`spade`), centroid-in-domain filtering, and damped spring + Laplacian relaxation until convergence.
-5. Cleanup (orientation, degenerate/duplicate removal, low-valence cavity repair, sliver edge flips, quality-guarded Laplacian smoothing) with constraint edges/vertices protected from flips, collapses, merges, and smoothing; assign labeled open/land nodestrings from open-boundary polylines, validate topology and constraint-edge presence, and interpolate source bathymetry onto nodes. `generate(progress=callback)` calls `callback(event)` with `{"stage", "iteration", "max_iterations", "displacement", "nodes", "elements"}` at `resample`, `poisson`, each `relax` iteration, and `finalize`; exceptions raised by the callback propagate out of `generate()`.
+5. Cleanup (orientation, degenerate/duplicate removal, interior low-valence cavity repair, boundary ear/low-valence vertex removal for boundary slivers, short boundary-edge collapses, sliver edge flips, quality-guarded Laplacian smoothing, and targeted boundary-aware interior vertex angle optimization) with vertex-link manifoldness checks and constraint edges/vertices protected from flips, collapses, merges, and smoothing; assign labeled open/land nodestrings from open-boundary polylines, validate topology and constraint-edge presence, and interpolate source bathymetry onto nodes (wet-clamped for water-only domains). `generate(progress=callback)` calls `callback(event)` with `{"stage", "iteration", "max_iterations", "displacement", "nodes", "elements"}` at `resample`, `poisson`, each `relax` iteration, and `finalize`; exceptions raised by the callback propagate out of `generate()`.
 
 ## Mesh
 
@@ -251,7 +255,7 @@ Generation stages:
 | `sample_raster(source, *, band=1, scale=1.0, offset=0.0, positive_down=False, resampling="bilinear", target_resolution=None, max_pixels=4_000_000, fill="mean", crs=None)` | bilinear nodal sampling of a multi-tile/directory/glob/VRT raster using the windowed loader; nodes are converted to WGS84 using `crs` or `mesh.crs`; `fill` accepts a number, `"mean"`, `"median"`, or `None` (NaN) |
 | `explore(output_html=None, *, title=None, max_elements=None)` | self-contained HTML diagnostic viewer coloring elements by `min_angle_deg`/`max_angle_deg`/`rx0`/`cfl_dt` with mesh-edge and constraint-edge overlays and hover metrics |
 | `interpolate_bathymetry(edgefx_or_grid, fill=0.0)` | Rust-side interpolation from an elevation grid |
-| `sample_bathymetry(geodata=None, fill=np.nan)` | sample source raster at mesh nodes |
+| `sample_bathymetry(geodata=None, fill=np.nan)` | sample source raster at mesh nodes; clamps wet-domain elevations to `<= 0.0` when `geodata.contour_level` is `None` or `<= 0.0` while preserving positive elevations for explicit wetting/drying (`contour_level > 0`) |
 | `assign_nodestrings(open_boundaries=None, *, labels=None)` | re-tag boundary nodestrings (uses `GeoData.open_boundary_labels` when available) |
 | `set_nodestrings(items)` | replace nodestrings from `Nodestring`, `(tag, nodes)`, or `(tag, nodes, label)` items |
 | `set_z(z)` | replace node bed elevations (positive up) |
@@ -453,9 +457,10 @@ Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygon
   - ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM (`_grd.dat`/`_dep.dat`/`_obc.dat`), MIKE 21 `.mesh`, Triangle `.node`/`.ele`, WW3 `.obc`, and SWAN boundary exports are checked against independent header/index/sign/boundary-tag assertions.
 - `tests/test_v02_features.py` covers localized polygon/polyline refinement zones (target lengths and global gradient limits), tagged hard-constraint preservation and cleanup protection, and wide-domain true geodesic edge-length accuracy under projection scale-factor correction; Rust unit/`proptest` tests cover the same invariants.
 - `tests/test_v03_features.py` plus Rust unit/`proptest` and CLI integration tests cover nested patch gradient limits/determinism, auto-CRS refinement/constraint inputs, named open-boundary label round-trips across `fort.14`/`.gr3`/`.msh`/MIKE 21/UGRID, multi-tile `sample_raster` nodata fallbacks, FV quality diagnostics and constraint-safe `optimize_fv`, planar/geographic `clip`, self-contained `explore` HTML, and progress callbacks.
+- `tests/test_topobathy_fixes.py` covers DEMNAS sea-fill + coarse positive bathymetry blending, narrow island–mainland channel isolation, wet-node `z <= 0` clamping for `contour_level=0` vs positive preservation for `contour_level>0`, hybrid vector-coastline + topobathy domains, local fine `raster_windows`, and nested `EdgeFx` boundary resampling preserving locally resolved islands/channels when global `h0` is much coarser.
 - Benchmark runners and recorded results live in [`benchmarks/`](../benchmarks/):
   - `benchmarks/run_benchmarks.py` — Sunda Strait / Banten at coarse/medium/high resolution (wall time, throughput, peak RSS, quality).
-  - `benchmarks/run_topobathy_benchmark.py` — Merak–Anyer high-resolution DEMNAS + BATNAS topobathy preset and the nested `merak_port` preset (35 m/140 m patches, named boundaries, breakwater constraint, FV optimization, smoothing, `rx0`, `CFL dt`).
+  - `benchmarks/run_topobathy_benchmark.py` — Merak–Anyer high-resolution DEMNAS + BATNAS topobathy preset and the nested `merak_port` preset (both with 0.0001° local raster windows; 35 m/140 m patches, named boundaries, breakwater constraint, FV optimization, smoothing, `rx0`, `CFL dt`).
   - `benchmarks/results/benchmarks.{json,md}`, `topobathy_benchmarks.{json,md}`, `benchmark_plot.png`, and `comparison.md` (isolated `CHLNDDEV/oceanmesh` install attempt and environment friction).
 
 ## License

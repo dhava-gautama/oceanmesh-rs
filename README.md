@@ -171,9 +171,27 @@ ll.write_ugrid("merak_anyer_ugrid.nc")
 
 `mesh.quality()` reports the Beckmann–Haidvogel topographic slope factor `rx0` (maximum and mean of `|h_i − h_j| / (h_i + h_j)` over wet edges), `cfl_dt = min(edge_length) / sqrt(g · H_max)`, and the usual angle/area/skewness statistics. `mesh.smooth_bathymetry(max_rx0=..., max_iter=..., preserve_boundary=False)` adjusts only wet-node `z` values using deterministic log-depth cyclic projections (dry nodes and mesh geometry are untouched) until `rx0 <= max_rx0`, returning `initial_rx0`, `final_rx0`, `iterations`, `converged`, and `max_change_m`.
 
+Fine local raster windows can be combined with the regional mosaic without exceeding the pixel cap, and hybrid vector-coastline (`land_path`) + topobathy domains are supported:
+
+```python
+geodata = GeoData.from_files(
+    (105.55, -6.25, 106.15, -5.75),
+    topo_path="data/demnas",
+    bathy_path="data/batnas.tif",
+    contour_level=0.0,
+    raster_resolution=0.0005,
+    raster_windows=[
+        {"bbox": (105.962, -5.962, 106.020, -5.908), "resolution": 0.0001,
+         "simplify_tolerance": 0.00005}
+    ],
+)
+```
+
+Blending uses high-resolution topography on the land side, valid negative bathymetry on the water side (so DEMNAS sea-fill never erases offshore depths), and guards against coarse positive bathymetry contaminating channels. When `contour_level <= 0` (and for vector water domains), `MeshGen` clamps wet-node elevation to `<= 0.0 m`; explicit wetting/drying domains (`contour_level > 0`) keep their positive overland elevations. See `tests/test_topobathy_fixes.py`.
+
 ![Merak–Anyer DEMNAS/BATNAS topobathy mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/merak_anyer_demnas_mesh.png)
 
-*Merak–Anyer (northern Sunda Strait) DEMNAS + BATNAS topobathy mesh — 16,870 nodes, 31,053 elements, minimum angle 23.69°, median minimum angle 49.45°, `rx0 = 0.25` after deterministic smoothing, `CFL dt = 1.13 s`; full domain (a) and nearshore zoom (b).*
+*Merak–Anyer (northern Sunda Strait) DEMNAS + BATNAS topobathy mesh — 16,877 nodes, 30,584 elements, minimum angle 21.33°, median minimum angle 49.32°, `rx0 = 0.25` after deterministic smoothing, `CFL dt = 1.18 s`; full domain (a) and nearshore zoom (b).*
 
 ### Localized refinement zones, hard constraints, and projection scaling (v0.2.0)
 
@@ -264,7 +282,7 @@ mesh.explore("merak_port_explore.html")           # self-contained HTML diagnost
 
 ![Merak Port nested Sunda Strait mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/merak_port_nested_mesh.png)
 
-*Merak Port nested Sunda Strait showcase (`examples/merak_port_showcase.py`): (a) regional forcing mesh with named open boundaries, (b) telescoping local edge lengths (35 m port → 140 m ferry corridor → km offshore), (c) Merak Port basin, Pulau Merak Besar channel, and breakwater constraint, (d) Merak–Bakauheni ferry corridor — 5,487 nodes, 10,205 elements, minimum angle 14.94°, median 49.16°, `rx0 = 0.25`, `CFL dt = 1.43 s`, 251.0 MB peak RSS.*
+*Merak Port nested Sunda Strait showcase (`examples/merak_port_showcase.py`): (a) regional forcing mesh with named open boundaries, (b) telescoping local edge lengths (35 m port → 140 m ferry corridor → km offshore), (c) Merak Port basin, Pulau Merak Besar channel, and breakwater constraint, (d) Merak–Bakauheni ferry corridor — 5,891 nodes, 10,970 elements, minimum angle 20.07°, median 49.15°, `rx0 = 0.25`, `CFL dt = 1.41 s`, 257.9 MB peak RSS.*
 
 ### Public data and showcase examples
 
@@ -315,12 +333,12 @@ Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land po
 | Sunda Strait | coarse | 1500 | GEBCO_2020 + GSHHG | 4,361 | 7,743 | 0.226 | 34,253 | 199.2 | 21.24 | 49.17 | 0.945 | yes |
 | Sunda Strait | medium | 800 | GEBCO_2020 + GSHHG | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
 | Sunda Strait | high | 350 | GEBCO_2020 + GSHHG | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
-| Merak–Anyer | high | 60 | DEMNAS + BATNAS | 16,870 | 31,053 | 1.652 | 18,797 | 161.7 | 23.69 | 49.45 | 0.949 | yes |
-| Merak Port (nested) | high | 900 (35/140 nested) | DEMNAS + BATNAS | 5,487 | 10,205 | 1.093 | 9,338 | 251.0 | 14.94 | 49.16 | 0.941 | yes |
+| Merak–Anyer | high | 60 | DEMNAS + BATNAS | 16,877 | 30,584 | 1.810 | 16,898 | 172.1 | 21.33 | 49.32 | 0.946 | yes |
+| Merak Port (nested) | high | 900 (35/140 nested) | DEMNAS + BATNAS | 5,891 | 10,970 | 3.212 | 3,415 | 257.9 | 20.07 | 49.15 | 0.942 | yes |
 
-The Merak–Anyer DEMNAS + BATNAS topobathy preset windows 49 DEMNAS tiles and 4 BATNAS sources to a 0.00035° grid on the 0 m contour (`h0 = 60 m` → `max_el = 3000 m`), taking 0.18 s to smooth to `rx0 = 0.25` with `CFL dt = 1.13 s`. The nested Merak Port preset couples 35 m port and 140 m ferry-corridor patches to a regional 900 m → 2800 m field with four named open boundaries, a breakwater constraint, and finite-volume optimization; its peak RSS stays at 251.0 MB while including the 0.50 s nested size-grid build and 1.09 s mesh generation. Full records in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
+Both DEMNAS + BATNAS presets read a 0.0001° (~11 m) local raster window around the Merak Port / Pulau Merak Besar channel on top of the regional mosaic. The Merak–Anyer preset windows 49 DEMNAS tiles and 4 BATNAS sources to a 0.00035° regional grid on the 0 m contour (`h0 = 60 m` → `max_el = 3000 m`), taking 0.17 s to smooth to `rx0 = 0.25` with `CFL dt = 1.18 s`; the nested Merak Port preset couples 35 m port and 140 m ferry-corridor patches to a regional 900 m → 2800 m field with four named open boundaries, a breakwater constraint, and finite-volume optimization, at 257.9 MB peak RSS. Full records in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
 
-All GEBCO/GSHHG Sunda Strait and Banten presets and the Merak–Anyer topobathy preset keep minimum angle above 20° with 100% positive areas and valid 2-manifold topology; the nested Merak Port showcase preserves the same invariants at 14.94° minimum angle (median 49.16°) over the high-resolution DEMNAS contour and breakwater constraint. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
+All presets — including both DEMNAS + BATNAS topobathy meshes (Merak–Anyer 21.33°, Merak Port 20.07°) — keep minimum angle >= 20° with 100% positive areas, valid 2-manifold topology, zero positive elevations on wet nodes (`z <= 0.0 m`), and an isolated Pulau Merak Besar island separated from Java by wet channel triangles. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
 
 ![Benchmark runtime, throughput, and quality](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/benchmark_plot.png)
 
@@ -343,7 +361,8 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - 100% strictly positive triangle signed areas (CCW orientation, no inverted or zero-area elements).
 - 2-manifold topology: every edge shared by 1 or 2 triangles, no duplicate vertices, no isolated nodes, closed watertight boundary loops.
 - Gradient-limited size functions: `|h_i − h_j| <= grade * distance_ij` across every adjacent grid edge.
-- Mainland/island boundary slivers removed deterministically; crossing-safe boundary resampling drops sub-grid islands without creating self-intersecting rings; Sunda/Banten regression fixtures require `min_angle >= 20°` (Merak–Anyer topobathy preset reaches 23.7°).
+- Mainland/island boundary slivers removed deterministically (including boundary ear/low-valence removal, short boundary-edge collapses, and boundary-aware interior angle optimization); crossing-safe boundary resampling de-duplicates touching polygons and drops sub-grid islands; Sunda/Banten regression fixtures and both Merak topobathy presets require `min_angle >= 20°`.
+- Topobathy blend guards keep DEMNAS sea-fill (`0.0`/near-zero) from overwriting valid negative BATNAS/GEBCO depths and prevent coarse positive land-bleed from closing channels; wet-domain nodes (`contour_level <= 0` or vector water domains) are clamped to `z <= 0.0` while explicit wetting/drying domains (`contour_level > 0`) retain positive overland elevations. Local fine raster windows (`raster_windows`, e.g. `0.0001°`) and hybrid `land_path` + topobathy domains preserve narrow island–mainland channels (`tests/test_topobathy_fixes.py`).
 - `rx0` / `CFL dt` diagnostics and deterministic, boundary-safe `smooth_bathymetry` convergence (`rx0 <= max_rx0`, finite `cfl_dt > 0`, dry nodes and topology preserved) in Rust unit + `proptest` and `pytest`.
 - Windowed multi-tile, directory, glob, and VRT raster ingestion, topobathy smoothstep blending, and 0 m / +10 m contour-domain extraction in `tests/test_rasters.py` (validated on DEMNAS + BATNAS tiles).
 - Byte-for-byte deterministic output for a fixed seed.

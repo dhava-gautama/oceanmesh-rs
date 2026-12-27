@@ -435,6 +435,8 @@ class GeoData:
         raster_resolution_deg: float | None = None,
         constraints_m: list[tuple[np.ndarray, str]] | None = None,
         open_boundary_labels: list[str | None] | None = None,
+        elevation_windows: list[Any] | None = None,
+        raster_windows: list[dict[str, Any]] | None = None,
     ) -> None:
         if not polygons_m:
             raise ValueError("water domain requires at least one polygon")
@@ -455,6 +457,8 @@ class GeoData:
         self._elevation = elevation
         self._elevation_bounds = elevation_bounds
         self._elevation_pixel_centers = elevation_pixel_centers
+        self._elevation_windows = list(elevation_windows or [])
+        self.raster_windows = list(raster_windows or [])
         self._to_metric = to_metric
         self._to_lonlat = to_lonlat
         self.contour_level = contour_level
@@ -598,6 +602,45 @@ class GeoData:
             out = np.full(len(flat), fill, dtype=np.float64)
             return out[0] if single else out
         source = flat if self._to_lonlat is None else self.to_lonlat(flat)
+        if self._elevation_windows:
+            vals = np.full(len(flat), fill, dtype=np.float64)
+            remaining = np.ones(len(flat), dtype=bool)
+            for mosaic in self._elevation_windows:
+                if not remaining.any():
+                    break
+                idx = np.flatnonzero(remaining)
+                west, south, east, north = mosaic.bounds
+                inside = (
+                    (source[idx, 0] >= west)
+                    & (source[idx, 0] <= east)
+                    & (source[idx, 1] >= south)
+                    & (source[idx, 1] <= north)
+                )
+                if not inside.any():
+                    continue
+                sub = idx[inside]
+                sampled = _sample_bilinear(
+                    mosaic.values,
+                    mosaic.bounds,
+                    source[sub, 0],
+                    source[sub, 1],
+                    fill,
+                    True,
+                )
+                finite = np.isfinite(sampled)
+                vals[sub[finite]] = sampled[finite]
+                remaining[sub[finite]] = False
+            if remaining.any():
+                idx = np.flatnonzero(remaining)
+                vals[idx] = _sample_bilinear(
+                    self._elevation,
+                    self._elevation_bounds,
+                    source[idx, 0],
+                    source[idx, 1],
+                    fill,
+                    self._elevation_pixel_centers,
+                )
+            return vals[0] if single else vals
         vals = _sample_bilinear(
             self._elevation,
             self._elevation_bounds,
@@ -692,6 +735,7 @@ class GeoData:
         topo_scale: float = 1.0,
         topo_offset: float = 0.0,
         raster_resolution: float | None = None,
+        raster_windows: Any | None = None,
         max_raster_pixels: int = 4_000_000,
         blend_level: float = 0.0,
         blend_half_width: float = 2.0,
@@ -736,6 +780,13 @@ class GeoData:
             Optional target raster grid spacing in degrees. When omitted, a
             grid bounded by ``max_raster_pixels`` is chosen automatically,
             never finer than the finest input source.
+        raster_windows:
+            Optional finer local working windows (list of dicts with
+            ``bbox``, ``resolution``, and optional ``topo_path``/``bathy_path``
+            overrides, or ``(bbox, resolution)`` tuples). Each window is read
+            and blended independently within ``max_raster_pixels``; contours
+            and node sampling use the finest window covering a point while the
+            regional background stays coarse.
         max_raster_pixels:
             Memory guard for the decimated mosaic (default 4 million pixels).
         blend_level, blend_half_width:
@@ -760,7 +811,7 @@ class GeoData:
         try:
             import shapely
             from pyproj import CRS, Transformer
-            from shapely.geometry import LineString, MultiLineString, box
+            from shapely.geometry import LineString, MultiLineString, Polygon, box
             from shapely.ops import unary_union
         except ImportError as exc:  # pragma: no cover - exercised via extras install
             raise ImportError(
@@ -780,6 +831,127 @@ class GeoData:
         if contour_level is not None and not (has_bathy or has_topo):
             raise ValueError("contour_level requires topo_path and/or bathy_path raster")
 
+        def _build_mosaic(
+            topo_src: Any,
+            bathy_src: Any,
+            bounds: tuple[float, float, float, float],
+            resolution: float,
+        ) -> Any:
+            bathy_mosaic = (
+                read_raster_mosaic(
+                    bathy_src,
+                    bounds,
+                    target_resolution=resolution,
+                    max_pixels=max_raster_pixels,
+                    band=bathy_band,
+                    positive_down=depth_positive_down,
+                    scale=bathy_scale,
+                    offset=bathy_offset,
+                    resampling="bilinear",
+                )
+                if bathy_src is not None
+                else None
+            )
+            topo_mosaic = (
+                read_raster_mosaic(
+                    topo_src,
+                    bounds,
+                    target_resolution=resolution,
+                    max_pixels=max_raster_pixels,
+                    band=1,
+                    positive_down=topo_positive_down,
+                    scale=topo_scale,
+                    offset=topo_offset,
+                    resampling="average",
+                )
+                if topo_src is not None
+                else None
+            )
+            if topo_mosaic is not None and bathy_mosaic is not None:
+                return blend_topobathy(
+                    topo_mosaic,
+                    bathy_mosaic,
+                    blend_level=blend_level,
+                    blend_half_width=blend_half_width,
+                )
+            return topo_mosaic if topo_mosaic is not None else bathy_mosaic
+
+        window_specs: list[dict[str, Any]] = []
+        if raster_windows is not None:
+            single_window_tuple = (
+                isinstance(raster_windows, tuple)
+                and len(raster_windows) == 2
+                and not isinstance(raster_windows[1], bool)
+                and isinstance(raster_windows[1], (int, float))
+                and isinstance(raster_windows[0], (list, tuple, np.ndarray))
+            )
+            if isinstance(raster_windows, dict):
+                raw_windows: list[Any] = [raster_windows]
+            elif single_window_tuple:
+                raw_windows = [raster_windows]
+            else:
+                raw_windows = list(raster_windows)
+            for wi, item in enumerate(raw_windows):
+                if isinstance(item, dict):
+                    allowed_keys = {
+                        "bbox",
+                        "resolution",
+                        "topo_path",
+                        "bathy_path",
+                        "simplify_tolerance",
+                    }
+                    extra = set(item) - allowed_keys
+                    if extra:
+                        raise ValueError(f"unknown raster window keys: {sorted(extra)}")
+                    if "bbox" not in item or "resolution" not in item:
+                        raise ValueError("raster window dict requires 'bbox' and 'resolution'")
+                    wb = tuple(float(v) for v in item["bbox"])
+                    wres = float(item["resolution"])
+                    wtopo = item.get("topo_path", topo_path)
+                    wbathy = item.get("bathy_path", bathy_path)
+                    wsimplify = item.get("simplify_tolerance")
+                else:
+                    try:
+                        wb_raw, wres_raw = item
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(
+                            "raster window must be {'bbox','resolution',...} or (bbox, resolution)"
+                        ) from exc
+                    wb = tuple(float(v) for v in wb_raw)
+                    wres = float(wres_raw)
+                    wtopo = topo_path
+                    wbathy = bathy_path
+                    wsimplify = None
+                if len(wb) != 4:
+                    raise ValueError("raster window bbox must have 4 numbers")
+                wb = (
+                    max(lon_min, min(wb[0], wb[2])),
+                    max(lat_min, min(wb[1], wb[3])),
+                    min(lon_max, max(wb[0], wb[2])),
+                    min(lat_max, max(wb[1], wb[3])),
+                )
+                if wb[2] <= wb[0] or wb[3] <= wb[1]:
+                    raise ValueError(f"raster window {wi} lies outside the domain bbox")
+                if not np.isfinite(wres) or wres <= 0.0:
+                    raise ValueError("raster window resolution must be positive and finite")
+                if wsimplify is not None:
+                    wsimplify = float(wsimplify)
+                    if not np.isfinite(wsimplify) or wsimplify < 0.0:
+                        raise ValueError(
+                            "raster window simplify_tolerance must be non-negative and finite"
+                        )
+                if wtopo is None and wbathy is None:
+                    raise ValueError("raster window requires topo_path and/or bathy_path")
+                window_specs.append(
+                    {
+                        "bbox": wb,
+                        "resolution": wres,
+                        "topo_path": wtopo,
+                        "bathy_path": wbathy,
+                        "simplify_tolerance": wsimplify,
+                    }
+                )
+
         mosaic = None
         grid_resolution: float | None = None
         if has_bathy or has_topo:
@@ -798,46 +970,38 @@ class GeoData:
                 grid_resolution = float(raster_resolution)
                 if not np.isfinite(grid_resolution) or grid_resolution <= 0.0:
                     raise ValueError("raster_resolution must be positive and finite")
+            mosaic = _build_mosaic(topo_path, bathy_path, bbox_f, grid_resolution)
 
-            bathy_mosaic = (
-                read_raster_mosaic(
-                    bathy_path,
-                    bbox_f,
-                    target_resolution=grid_resolution,
-                    max_pixels=max_raster_pixels,
-                    band=bathy_band,
-                    positive_down=depth_positive_down,
-                    scale=bathy_scale,
-                    offset=bathy_offset,
-                    resampling="bilinear",
-                )
-                if has_bathy
-                else None
+        elevation_windows: list[Any] = []
+        window_tolerances: list[float | None] = []
+        raster_window_meta: list[dict[str, Any]] = []
+        for spec in window_specs:
+            if spec["topo_path"] is None and spec["bathy_path"] is None:
+                continue
+            win_mosaic = _build_mosaic(
+                spec["topo_path"],
+                spec["bathy_path"],
+                spec["bbox"],
+                spec["resolution"],
             )
-            topo_mosaic = (
-                read_raster_mosaic(
-                    topo_path,
-                    bbox_f,
-                    target_resolution=grid_resolution,
-                    max_pixels=max_raster_pixels,
-                    band=1,
-                    positive_down=topo_positive_down,
-                    scale=topo_scale,
-                    offset=topo_offset,
-                    resampling="average",
-                )
-                if has_topo
-                else None
+            if win_mosaic is None:
+                continue
+            elevation_windows.append(win_mosaic)
+            window_tolerances.append(spec["simplify_tolerance"])
+            raster_window_meta.append(
+                {
+                    "bbox": list(spec["bbox"]),
+                    "resolution": float(spec["resolution"]),
+                    "sources": list(win_mosaic.sources),
+                    "simplify_tolerance": spec["simplify_tolerance"],
+                }
             )
-            if topo_mosaic is not None and bathy_mosaic is not None:
-                mosaic = blend_topobathy(
-                    topo_mosaic,
-                    bathy_mosaic,
-                    blend_level=blend_level,
-                    blend_half_width=blend_half_width,
-                )
-            else:
-                mosaic = topo_mosaic if topo_mosaic is not None else bathy_mosaic
+        window_order = sorted(
+            range(len(elevation_windows)),
+            key=lambda i: abs(float(elevation_windows[i].resolution[0])),
+        )
+        elevation_windows = [elevation_windows[i] for i in window_order]
+        window_tolerances = [window_tolerances[i] for i in window_order]
 
         if contour_level is not None:
             assert mosaic is not None
@@ -848,6 +1012,25 @@ class GeoData:
                 simplify_tolerance=simplify_tolerance,
                 min_area=contour_min_area,
             )
+            # Replace the coarse contour inside each fine window with the
+            # window's own higher-resolution contour (coarsest first so finer
+            # overlapping windows win).
+            for win, wtol in reversed(list(zip(elevation_windows, window_tolerances, strict=True))):
+                wb = win.bounds
+                win_poly = box(*wb)
+                tol = simplify_tolerance if wtol is None else float(wtol)
+                try:
+                    fine_water = contour_water_geometry(
+                        win,
+                        float(contour_level),
+                        wb,
+                        simplify_tolerance=tol,
+                        min_area=contour_min_area,
+                    )
+                except ValueError:
+                    fine_water = Polygon()
+                outside = water.difference(win_poly)
+                water = shapely.make_valid(unary_union([outside, fine_water]))
         else:
             water = bbox_poly
             if land_path is not None:
@@ -982,4 +1165,6 @@ class GeoData:
             raster_resolution_deg=grid_resolution,
             constraints_m=constraints_m,
             open_boundary_labels=open_labels_m,
+            elevation_windows=elevation_windows,
+            raster_windows=raster_window_meta,
         )

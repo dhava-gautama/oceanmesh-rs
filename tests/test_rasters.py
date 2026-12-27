@@ -200,8 +200,9 @@ def test_topobathy_blend_smoothstep_and_nodata_fallback() -> None:
     assert blended.values[0, 2] == pytest.approx(5.0)  # topo dominates above +2 m
     assert blended.values[0, 3] == pytest.approx(-40.0)  # topo nodata -> bathy
     assert blended.values[0, 4] == pytest.approx(3.0)  # bathy nodata -> topo
-    # Midpoint elevation 0 blends halfway through the smoothstep.
-    assert blended.values[0, 1] == pytest.approx(0.5 * (-50.0 + 0.0))
+    # Near-zero DEMNAS sea-fill (0 m) must not overwrite valid negative
+    # offshore bathymetry from the coarser bathy product.
+    assert blended.values[0, 1] == pytest.approx(-50.0)
     assert np.isfinite(blended.values).all()
     with pytest.raises(ValueError):
         blend_topobathy(topo, bathy, blend_half_width=-1.0)

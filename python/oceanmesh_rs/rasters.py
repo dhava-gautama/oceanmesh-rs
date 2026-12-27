@@ -284,11 +284,19 @@ def blend_topobathy(
 ) -> RasterMosaic:
     """Blend high-res topographic DEM with offshore bathymetry.
 
-    Both inputs must share the same grid. Where both are valid, a smoothstep
-    weight based on the topographic elevation blends from offshore bathymetry
-    below ``blend_level - blend_half_width`` to topographic elevation above
-    ``blend_level + blend_half_width``. Nodata in either source falls back to
-    the other source.
+    Both inputs must share the same grid. Where both are valid:
+
+    - topographic elevations at or below ``blend_level`` select valid negative
+      bathymetry from ``bathy`` (so near-zero sea-fill in a DEM never
+      overwrites offshore depths), falling back to the topographic water
+      elevation if ``bathy`` has a non-negative/land-bleed value;
+    - above ``blend_level``, a smoothstep weight over ``blend_half_width``
+      blends from bathymetry (capped at the topographic elevation) to the
+      topographic height, keeping positive overland elevations on land;
+    - ``blend_half_width == 0`` selects bathymetry below the seam and
+      topography above it.
+
+    Nodata in either source falls back to the other source.
     """
     if topo is None and bathy is None:
         raise ValueError("blend_topobathy requires at least one raster")
@@ -315,12 +323,23 @@ def blend_topobathy(
     out[topo_ok & ~bathy_ok] = topo_v[topo_ok & ~bathy_ok]
     out[bathy_ok & ~topo_ok] = bathy_v[bathy_ok & ~topo_ok]
     if both.any():
-        if blend_half_width == 0.0:
-            weight = (topo_v[both] >= blend_level).astype(np.float64)
-        else:
-            t = (topo_v[both] - (blend_level - blend_half_width)) / (2.0 * blend_half_width)
+        tv = topo_v[both]
+        bv = bathy_v[both]
+        sea = tv <= blend_level
+        # On the sea side, use valid sub-seam bathymetry (so near-zero DEMNAS
+        # sea-fill never overwrites negative BATNAS/GEBCO depths) but fall
+        # back to the high-resolution topographic water elevation if the
+        # coarser bathy product carries positive land-bleed values.
+        bathy_water = sea & (bv < blend_level)
+        topo_water = sea & ~bathy_water
+        t = np.clip((tv - blend_level) / max(blend_half_width, 1e-12), 0.0, 1.0)
+        weight = np.ones_like(tv)
+        if blend_half_width > 0.0:
             weight = _smoothstep(t)
-        out[both] = weight * topo_v[both] + (1.0 - weight) * bathy_v[both]
+        bathy_safe = np.minimum(bv, tv)
+        land_side = weight * tv + (1.0 - weight) * bathy_safe
+        merged = np.where(bathy_water, bv, np.where(topo_water, tv, land_side))
+        out[both] = merged
     return RasterMosaic(
         values=out,
         bounds=topo.bounds,

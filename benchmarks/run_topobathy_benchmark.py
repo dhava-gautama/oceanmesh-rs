@@ -35,6 +35,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "bbox": (105.74, -6.14, 106.04, -5.86),
         "contour_level": 0.0,
         "raster_resolution": 0.00035,
+        "fine_raster_bbox": (105.965, -5.955, 106.020, -5.910),
+        "fine_raster_resolution": 0.0001,
+        "fine_simplify_tolerance": 0.00005,
         "max_raster_pixels": 4_000_000,
         "blend_level": 0.0,
         "blend_half_width": 2.0,
@@ -55,6 +58,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "bbox": (105.55, -6.25, 106.15, -5.75),
         "contour_level": 0.0,
         "raster_resolution": 0.0005,
+        "fine_raster_bbox": (105.962, -5.962, 106.020, -5.908),
+        "fine_raster_resolution": 0.0001,
+        "fine_simplify_tolerance": 0.00005,
         "max_raster_pixels": 4_000_000,
         "blend_level": 0.0,
         "blend_half_width": 2.0,
@@ -171,6 +177,15 @@ def run_single(args: argparse.Namespace) -> dict[str, Any]:
     bbox = tuple(float(v) for v in preset["bbox"])
     open_boundaries, constraints, refinements, _ = _build_inputs(preset)
 
+    raster_windows = None
+    if "fine_raster_bbox" in preset:
+        raster_windows = [
+            {
+                "bbox": tuple(float(v) for v in preset["fine_raster_bbox"]),
+                "resolution": float(preset["fine_raster_resolution"]),
+                "simplify_tolerance": float(preset["fine_simplify_tolerance"]),
+            }
+        ]
     t0 = time.perf_counter()
     geodata = GeoData.from_files(
         bbox,
@@ -178,6 +193,7 @@ def run_single(args: argparse.Namespace) -> dict[str, Any]:
         bathy_path=batnas,
         contour_level=float(preset["contour_level"]),
         raster_resolution=float(preset["raster_resolution"]),
+        raster_windows=raster_windows,
         max_raster_pixels=int(preset["max_raster_pixels"]),
         blend_level=float(preset["blend_level"]),
         blend_half_width=float(preset["blend_half_width"]),
@@ -255,6 +271,8 @@ def run_single(args: argparse.Namespace) -> dict[str, Any]:
         "max_rx0": float(preset["max_rx0"]),
         "smooth_iter": int(preset["smooth_iter"]),
     }
+    if "fine_raster_resolution" in preset:
+        parameters["fine_raster_resolution_deg"] = float(preset["fine_raster_resolution"])
     if refinements is not None:
         parameters.update(
             {
@@ -284,6 +302,7 @@ def run_single(args: argparse.Namespace) -> dict[str, Any]:
             "demnas_sources": demnas_count,
             "batnas_sources": batnas_count,
             "raster_resolution_deg": float(preset["raster_resolution"]),
+            "raster_windows": list(geodata.raster_windows),
             "contour_level_m": float(preset["contour_level"]),
         },
         "bbox_lonlat": list(bbox),
@@ -382,6 +401,8 @@ def format_markdown(records: list[dict[str, Any]], environment: dict[str, Any]) 
             "  smoothing (`rx0 <= max_rx0 = 0.25`, `CFL dt` from the shortest edge and",
             "  maximum depth).",
             "- `Peak RSS` is measured per case in a fresh subprocess via `getrusage`.",
+            "- Both DEMNAS presets read a 0.0001° (~11 m) local raster window around the",
+            "  Merak Port / Pulau Merak Besar channel on top of the regional mosaic.",
             "- `merak_port_nested` adds nested 35 m (port basin) and 140 m (ferry corridor)",
             "  refinement patches, named open boundaries, a breakwater PSLG constraint, and",
             "  finite-volume orthogonality optimization before bathymetry smoothing.",

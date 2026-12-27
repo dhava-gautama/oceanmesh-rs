@@ -155,3 +155,70 @@ def run_showcase(
     )
     print(f"[{region}] outputs written to {out_dir}")
     return summary
+
+
+def assert_separated_island(
+    mesh: Mesh,
+    geodata: GeoData,
+    island_lonlat: tuple[float, float],
+    channel_lonlat: tuple[float, float],
+    *,
+    search_radius_m: float = 450.0,
+) -> dict[str, Any]:
+    """Verify an island is an isolated hole separated from land by wet mesh."""
+    import numpy as np
+    from oceanmesh_rs import _core
+
+    island_m = geodata.to_metric(np.asarray(island_lonlat, dtype=np.float64))
+    channel_m = geodata.to_metric(np.asarray(channel_lonlat, dtype=np.float64))
+    probe = np.asarray([island_m, channel_m], dtype=np.float64)
+    inside = _core.inpoly(probe, geodata.polygons_flat).tolist()
+    if inside[0] or not inside[1]:
+        raise AssertionError(
+            f"island/channel domain check failed: inside={inside} "
+            "(island must be land, channel must be water)"
+        )
+    island_hole = False
+    for _ext, holes in geodata.polygons_m:
+        for hole in holes:
+            ring = np.asarray(hole, dtype=np.float64).reshape(-1, 2)
+            if len(ring) < 3:
+                continue
+            hit = _core.inpoly(
+                island_m.reshape(1, 2),
+                [(ring.ravel().tolist(), [])],
+            ).tolist()
+            if hit[0]:
+                island_hole = True
+                break
+        if island_hole:
+            break
+    if not island_hole:
+        raise AssertionError("island is not an isolated hole in the water domain")
+    pts = mesh.nodes
+    elems = mesh.elements.astype(np.int64)
+    centroids = pts[elems].mean(axis=1)
+    dist = np.linalg.norm(centroids - channel_m.reshape(1, 2), axis=1)
+    wet_near_channel = int(
+        np.count_nonzero((dist <= search_radius_m) & (mesh.z[elems].max(axis=1) <= 0.0))
+    )
+    if wet_near_channel < 1:
+        raise AssertionError("no wet mesh triangles found in the island-mainland channel")
+    loops = mesh.boundary_loops()
+    island_loop = False
+    for loop in loops:
+        if len(loop) < 3:
+            continue
+        lc = pts[np.asarray(loop, dtype=np.int64)].mean(axis=0)
+        if np.linalg.norm(lc - island_m.reshape(2)) <= 1500.0:
+            island_loop = True
+            break
+    if not island_loop:
+        raise AssertionError("no mesh boundary loop encloses the island")
+    return {
+        "island_inside_water": bool(inside[0]),
+        "channel_inside_water": bool(inside[1]),
+        "island_hole": island_hole,
+        "wet_triangles_near_channel": wet_near_channel,
+        "island_mesh_boundary_loop": island_loop,
+    }

@@ -37,10 +37,18 @@ from oceanmesh_rs.edgefx import RefinementZone
 from oceanmesh_rs.geodata import ConstraintLine, OpenBoundary
 from oceanmesh_rs.rasters import normalize_raster_sources
 
+try:
+    from .common import assert_separated_island
+except ImportError:  # run as a direct script from examples/
+    from common import assert_separated_island
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BBOX = (105.55, -6.25, 106.15, -5.75)
 DEFAULT_PORT_ZOOM = (105.965, -5.970, 106.025, -5.905)
 DEFAULT_CORRIDOR_ZOOM = (105.73, -5.940, 105.90, -5.850)
+MERAK_ISLAND_LONLAT = (105.989, -5.9339)
+MERAK_CHANNEL_LONLAT = (105.9975, -5.9355)
+FINE_WINDOW_MARGIN_DEG = 0.012
 
 
 def _edge_line(p0: tuple[float, float], p1: tuple[float, float]) -> np.ndarray:
@@ -296,6 +304,8 @@ def main() -> int:
     parser.add_argument("--corridor-zoom", nargs=4, type=float, default=list(DEFAULT_CORRIDOR_ZOOM))
     parser.add_argument("--contour-level", type=float, default=0.0)
     parser.add_argument("--raster-resolution", type=float, default=0.0005)
+    parser.add_argument("--fine-raster-resolution", type=float, default=0.0001)
+    parser.add_argument("--fine-simplify-tolerance", type=float, default=0.00005)
     parser.add_argument("--max-raster-pixels", type=int, default=4_000_000)
     parser.add_argument("--blend-level", type=float, default=0.0)
     parser.add_argument("--blend-half-width", type=float, default=2.0)
@@ -365,6 +375,26 @@ def main() -> int:
     ]
     constraints = [ConstraintLine(points=BREAKWATER, tag="merak_breakwater")]
 
+    fine_bbox = (
+        max(bbox[0], float(MERAK_PORT_POLYGON[:, 0].min()) - FINE_WINDOW_MARGIN_DEG),
+        max(bbox[1], float(MERAK_PORT_POLYGON[:, 1].min()) - FINE_WINDOW_MARGIN_DEG),
+        min(bbox[2], float(MERAK_PORT_POLYGON[:, 0].max()) + FINE_WINDOW_MARGIN_DEG),
+        min(bbox[3], float(MERAK_PORT_POLYGON[:, 1].max()) + FINE_WINDOW_MARGIN_DEG),
+    )
+    raster_window_specs: list[dict[str, Any]] = []
+    if (
+        args.fine_raster_resolution > 0.0
+        and fine_bbox[2] > fine_bbox[0]
+        and fine_bbox[3] > fine_bbox[1]
+    ):
+        raster_window_specs.append(
+            {
+                "bbox": fine_bbox,
+                "resolution": args.fine_raster_resolution,
+                "simplify_tolerance": args.fine_simplify_tolerance,
+            }
+        )
+
     t0 = time.perf_counter()
     geodata = GeoData.from_files(
         bbox,
@@ -372,6 +402,7 @@ def main() -> int:
         bathy_path=args.batnas_dir,
         contour_level=args.contour_level,
         raster_resolution=args.raster_resolution,
+        raster_windows=raster_window_specs or None,
         max_raster_pixels=args.max_raster_pixels,
         blend_level=args.blend_level,
         blend_half_width=args.blend_half_width,
@@ -434,6 +465,13 @@ def main() -> int:
     validation = mesh.validate()
     if not validation.valid:
         raise SystemExit("generated mesh failed topology validation")
+    if float(mesh.z.max()) > 1e-9:
+        raise SystemExit(f"wet mesh carries positive bed elevation: {mesh.z.max():.3f} m")
+    if quality["min_angle_deg"] < 20.0 - 1e-6:
+        raise SystemExit(f"min_angle {quality['min_angle_deg']:.2f} deg is below 20 deg")
+    if quality["rx0"] > args.max_rx0 + 1e-6:
+        raise SystemExit(f"rx0 {quality['rx0']:.4f} exceeds max_rx0={args.max_rx0}")
+    island_check = assert_separated_island(mesh, geodata, MERAK_ISLAND_LONLAT, MERAK_CHANNEL_LONLAT)
 
     t4 = time.perf_counter()
     lonlat = mesh.to_lonlat()
@@ -485,6 +523,7 @@ def main() -> int:
             "demnas_tiles": demnas_count,
             "batnas_sources": batnas_count,
             "raster_resolution_deg": geodata.raster_resolution_deg,
+            "raster_windows": geodata.raster_windows,
             "contour_level_m": args.contour_level,
         },
         "parameters": {
@@ -502,6 +541,7 @@ def main() -> int:
             "max_rx0": args.max_rx0,
             "smooth_iter": args.smooth_iter,
             "fv_iterations": args.fv_iterations,
+            "fine_raster_resolution_deg": args.fine_raster_resolution,
         },
         "nested": {
             "enabled": bool(edgefx.is_nested),
@@ -559,6 +599,7 @@ def main() -> int:
             "errors": validation.errors,
             "n_boundary_loops": validation.n_boundary_loops,
             "n_components": validation.n_components,
+            "island_channel_check": island_check,
         },
         "outputs": {
             "figure_png": figure_path.name,

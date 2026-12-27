@@ -7,7 +7,8 @@ the real shallow-shelf to deep-trench bathymetry transition.
 
 `run_topobathy_benchmark.py` benchmarks the high-resolution Merak–Anyer
 (northern Sunda Strait) DEMNAS + BATNAS topobathy preset (`h0 = 60 m`,
-`max_el = 3000 m`, 0 m contour domain) and the nested `merak_port` preset
+`max_el = 3000 m`, 0 m contour domain with a 0.0001° local raster window
+around Merak Port / Pulau Merak Besar) and the nested `merak_port` preset
 (regional `h0 = 900 m` → `max_el = 2800 m` with 35 m Merak Port / Pulau Merak
 Besar and 140 m Merak–Bakauheni ferry-corridor refinement patches, named open
 boundaries, a breakwater constraint, and FV optimization), reporting
