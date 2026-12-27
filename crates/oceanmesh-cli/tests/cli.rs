@@ -426,3 +426,101 @@ fn generate_supports_refinement_zones_and_constraint_polylines() {
     assert!(q.min_angle_deg > 8.0, "min angle {}", q.min_angle_deg);
     let _ = fs::remove_dir_all(&root);
 }
+
+const V03_FEATURES_TOML: &str = r#"
+name = "v03"
+title = "CLI v0.3 nested sizing and named boundaries"
+h0 = 800.0
+max_el = 2000.0
+grade = 0.2
+seed = 11
+max_iter = 8
+max_points = 60000
+nested = true
+fv_optimize = true
+fv_iterations = 3
+formats = ["fort14", "gr3", "msh", "mesh"]
+
+open_boundaries = [
+  { points = [[0.0, 0.0], [10000.0, 0.0]], label = "south_inlet" },
+  { points = [[10000.0, 0.0], [10000.0, 8000.0]], label = "east_open" }
+]
+
+[[polygons]]
+exterior = [[0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0]]
+holes = []
+
+[[refinements]]
+h_target = 300.0
+buffer = 400.0
+polygons = [{ exterior = [[6000.0, 3000.0], [8500.0, 3000.0], [8500.0, 5500.0], [6000.0, 5500.0]], holes = [] }]
+
+[[constraints]]
+tag = "breakwater"
+points = [[1500.0, 6500.0], [4500.0, 6500.0]]
+"#;
+
+#[test]
+fn generate_supports_v03_nested_named_boundaries_and_fv() {
+    let root = test_dir("generate_v03");
+    let config = root.join("v03.toml");
+    fs::write(&config, V03_FEATURES_TOML).unwrap();
+    for dir_name in ["out_a", "out_b"] {
+        let out = root.join(dir_name);
+        let output = run(&[
+            "generate",
+            config.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("nested=true"), "{stdout}");
+        assert!(stdout.contains("obtuse="), "{stdout}");
+        assert!(stdout.contains("rx0="), "{stdout}");
+        assert!(stdout.contains("cfl_dt="), "{stdout}");
+        for name in ["v03.fort.14", "v03.gr3", "v03.msh", "v03.mesh"] {
+            assert!(out.join(name).exists(), "missing {name}");
+        }
+    }
+    let out_a = root.join("out_a");
+    let out_b = root.join("out_b");
+    for name in ["v03.fort.14", "v03.gr3", "v03.msh", "v03.mesh"] {
+        assert_eq!(
+            fs::read(out_a.join(name)).unwrap(),
+            fs::read(out_b.join(name)).unwrap(),
+            "non-deterministic output {name}"
+        );
+    }
+    for (file, fmt) in [
+        ("v03.fort.14", MeshFormat::Fort14),
+        ("v03.gr3", MeshFormat::Gr3),
+        ("v03.msh", MeshFormat::Gmsh),
+        ("v03.mesh", MeshFormat::Mike21),
+    ] {
+        let mesh = read_mesh(&out_a.join(file), Some(fmt)).unwrap();
+        let report = mesh.validate();
+        assert!(report.is_valid(), "{file}: {:?}", report.errors);
+        let labels: Vec<&str> = mesh
+            .nodestrings
+            .iter()
+            .filter_map(|ns| ns.label.as_deref())
+            .collect();
+        assert!(labels.contains(&"south_inlet"), "{file}: {labels:?}");
+        assert!(labels.contains(&"east_open"), "{file}: {labels:?}");
+    }
+    let fort14 = read_mesh(&out_a.join("v03.fort.14"), Some(MeshFormat::Fort14)).unwrap();
+    let on_breakwater: Vec<u32> = (0..fort14.nodes.len())
+        .filter(|&i| (fort14.nodes[i].y - 6500.0).abs() < 1e-6)
+        .map(|i| i as u32)
+        .collect();
+    assert!(
+        on_breakwater.len() >= 4,
+        "breakwater nodes: {on_breakwater:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

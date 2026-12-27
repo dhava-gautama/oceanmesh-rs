@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from . import _core
 from .edgefx import EdgeFx
 from .geodata import GeoData
@@ -31,6 +33,11 @@ class MeshGen:
         cleanup: bool = True,
         validate_topology: bool = True,
         title: str = "oceanmesh-rs unstructured mesh",
+        fv_optimize: bool = False,
+        fv_iterations: int = 6,
+        fv_min_angle_deg: float = 20.0,
+        fv_obtuse_angle_deg: float = 120.0,
+        fv_smoothing: float = 0.25,
     ) -> None:
         if edgefx is None and h is None:
             raise ValueError("MeshGen requires an EdgeFx or a constant edge length h")
@@ -57,8 +64,18 @@ class MeshGen:
         self.cleanup = bool(cleanup)
         self.validate_topology = bool(validate_topology)
         self.title = title
+        self.fv_optimize = bool(fv_optimize)
+        self.fv_iterations = int(fv_iterations)
+        self.fv_min_angle_deg = float(fv_min_angle_deg)
+        self.fv_obtuse_angle_deg = float(fv_obtuse_angle_deg)
+        self.fv_smoothing = float(fv_smoothing)
 
-    def generate(self, *, title: str | None = None) -> Mesh:
+    def generate(
+        self,
+        *,
+        title: str | None = None,
+        progress: Any | None = None,
+    ) -> Mesh:
         """Run the constrained DistMesh pipeline and return a :class:`Mesh`."""
         scale_grid = None
         if self.edgefx is not None:
@@ -74,7 +91,7 @@ class MeshGen:
             self.geodata.open_boundaries_flat,
             constraints=self.geodata.constraints_flat,
             scale=scale_grid,
-            size=None if self.edgefx is None else self.edgefx.grid,
+            size=None if self.edgefx is None else self.edgefx._size_source,
             h=self.h,
             max_iter=self.max_iter,
             seed=self.seed,
@@ -90,8 +107,17 @@ class MeshGen:
             cleanup=self.cleanup,
             validate_topology=self.validate_topology,
             title=title if title is not None else self.title,
+            open_boundary_labels=self.geodata.open_boundary_labels,
+            progress=progress,
         )
         mesh = Mesh(inner, geodata=self.geodata, edgefx=self.edgefx)
+        if self.fv_optimize:
+            mesh.optimize_fv(
+                max_iter=self.fv_iterations,
+                min_angle_deg=self.fv_min_angle_deg,
+                obtuse_angle_deg=self.fv_obtuse_angle_deg,
+                smoothing=self.fv_smoothing,
+            )
         if self.geodata.has_elevation:
             mesh.sample_bathymetry(self.geodata)
         return mesh

@@ -7,8 +7,9 @@ use std::path::Path;
 use crate::error::{MeshError, Result};
 use crate::geometry::Point;
 use crate::io::{
-    depth_from_elevation, elevation_from_depth, fmt_f64, next_nonempty, parse_boundary_tokens,
-    parse_f64, parse_i64, parse_tokens, read_text, strip_comment, write_text,
+    attach_nodestring_labels, depth_from_elevation, elevation_from_depth, fmt_f64, label_marker,
+    next_nonempty, parse_boundary_tokens, parse_f64, parse_i64, parse_label_marker, parse_tokens,
+    read_text, strip_comment, write_text,
 };
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
@@ -100,7 +101,11 @@ pub fn parse(text: &str) -> Result<Mesh> {
     }
 
     let mut boundary_tokens: Vec<i64> = Vec::new();
+    let mut labels = BTreeMap::new();
     for line in &lines[cursor..] {
+        if let Some((idx, label)) = parse_label_marker(line) {
+            labels.insert(idx, label);
+        }
         let cleaned = strip_comment(line);
         if cleaned.is_empty() {
             continue;
@@ -109,7 +114,8 @@ pub fn parse(text: &str) -> Result<Mesh> {
             boundary_tokens.push(parse_i64(tok, ".gr3 boundary section")?);
         }
     }
-    let nodestrings = parse_boundary_tokens(&boundary_tokens, np)?;
+    let mut nodestrings = parse_boundary_tokens(&boundary_tokens, np)?;
+    attach_nodestring_labels(&mut nodestrings, &labels);
     let mut mesh = Mesh::new(title, nodes, z, elements).map_err(MeshError::Parse)?;
     mesh.nodestrings = nodestrings;
     Ok(mesh)
@@ -156,7 +162,7 @@ pub fn format_gr3(mesh: &Mesh) -> Result<String> {
         .filter(|ns| ns.nodes.len() >= 2)
         .collect();
     let _ = writeln!(out, "{}", valid.len());
-    for ns in valid {
+    for (ns_index, ns) in valid.iter().enumerate() {
         let _ = write!(out, "{}", ns.nodes.len());
         for (k, &node) in ns.nodes.iter().enumerate() {
             let id = node as i64 + 1;
@@ -165,6 +171,9 @@ pub fn format_gr3(mesh: &Mesh) -> Result<String> {
             } else {
                 let _ = write!(out, " {}", id);
             }
+        }
+        if let Some(label) = &ns.label {
+            let _ = write!(out, " # {}", label_marker(ns_index, label));
         }
         out.push('\n');
     }

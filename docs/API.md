@@ -1,4 +1,4 @@
-# oceanmesh-rs API reference (v0.2.0)
+# oceanmesh-rs API reference (v0.3.0)
 
 Conventions:
 
@@ -10,8 +10,8 @@ Conventions:
 ```python
 from oceanmesh_rs import (
     ConstraintGroup, ConstraintLine, EdgeFx, GeoData, Mesh, MeshGen,
-    Nodestring, RefinementZone, ValidationReport, dpoly, inpoly, limgrad,
-    __version__,
+    Nodestring, OpenBoundary, RefinementZone, ValidationReport, dpoly,
+    inpoly, limgrad, __version__,
 )
 ```
 
@@ -33,8 +33,8 @@ GeoData.from_files(
     blend_level=0.0,           # topobathy smoothstep centre (m elevation)
     blend_half_width=2.0,      # topobathy smoothstep half-width (m)
     contour_min_area=0.0,      # drop contour polygons smaller than this lon/lat area (deg²)
-    open_boundaries=None,      # explicit lon/lat polylines; default = water bbox edges
-    constraints=None,          # internal hard-constraint polylines (lon/lat, optional tags)
+    open_boundaries=None,      # OpenBoundary/dict/(geometry,label)/lonlat lines; default = water bbox edges
+    constraints=None,          # internal hard-constraint polylines (lon/lat, optional tags/crs)
     projection=None,           # pyproj CRS; default local stereographic
     depth_positive_down=False,
     simplify_tolerance=0.0,    # simplify water polygon in degrees
@@ -46,19 +46,21 @@ GeoData.from_files(
 
 GeoData.from_planar(
     polygons,                  # shapely polygons or [(exterior, [holes]), ...] in metres
-    open_boundaries=None,      # list of (N,2) metric polylines
+    open_boundaries=None,      # list of metric polylines or labeled OpenBoundary items
     *,
     elevation=None,            # 2D north-up (row 0 = north) bed elevation, +up
     elevation_bounds=None,     # (west, south, east, north); defaults to domain bbox
     depth_positive_down=False,
     projection=None,
-    constraints=None,          # metric hard-constraint polylines (optional tags)
+    constraints=None,          # metric or auto-CRS hard-constraint polylines (optional tags/crs)
 ) -> GeoData
 ```
 
 ``bathy_path`` and ``topo_path`` accept a single GeoTIFF/VRT, a directory of tiles, a glob, or a list of paths. Reads are windowed per tile with overview decimation; coarser sources fill the grid first and finer sources overwrite overlaps (for example DEMNAS over BATNAS in the intertidal/nearshore band). When ``contour_level`` is set, ``land_path`` is not used and the domain is extracted as the region where the blended elevation is ``<= contour_level`` (``0.0`` m for shoreline/port domains, ``+10.0`` m for overland wetting/drying). ``topo_path`` blends smoothly into ``bathy_path`` over ``blend_level ± blend_half_width``; nodata in either source falls back to the other.
 
-``constraints`` accepts internal hard-constraint polylines as NumPy ``(n, 2)`` arrays, Shapely geometries, GeoJSON strings/dicts, ``ConstraintLine(points, tag="constraint")`` objects, or dicts with ``geometry`` and ``tag``/``group``. In ``from_files`` they are lon/lat and projected with the domain CRS; in ``from_planar`` they are metric. Constraint polylines must lie strictly inside the water domain and cannot intersect each other, the domain boundary, or themselves; closed rings are detected when the first point is repeated at the end.
+``constraints`` accepts internal hard-constraint polylines as NumPy ``(n, 2)`` arrays, Shapely geometries, GeoJSON strings/dicts, ``ConstraintLine(points, tag="constraint", crs=None)`` objects, or dicts with ``geometry``, ``tag``/``group``, and optional ``crs``. In ``from_files`` coordinates default to WGS84 lon/lat and are projected with the domain CRS; if a constraint supplies a non-WGS84 ``crs`` it is reprojected from that CRS. In ``from_planar`` constraints are metric unless a ``crs`` is supplied together with ``projection=...``. Constraint polylines must lie strictly inside the water domain and cannot intersect each other, the domain boundary, or themselves; closed rings are detected when the first point is repeated at the end.
+
+``open_boundaries`` accepts polylines, ``OpenBoundary(geometry, label=None, crs=None)`` objects, dicts with ``geometry``/``label``/``crs`` (including GeoJSON Features), Shapely geometries, or ``(geometry, label)`` tuples. In ``from_files`` explicit open boundaries are intersected with the water-domain boundary so projected segments match the meshed boundary exactly, and each segment keeps its ``label`` (for example ``south_sunda_strait``, ``north_java_sea``).
 
 Properties and methods:
 
@@ -68,7 +70,8 @@ Properties and methods:
 | `bbox_lonlat` | source geographic bbox or `None` |
 | `projection` | projected CRS string or `None` for planar data |
 | `polygons_m` | list of `(exterior, holes)` arrays in metres |
-| `open_boundaries_m` | list of open-boundary polylines in metres |
+| `open_boundaries_m`, `open_boundary_labels` | open-boundary polylines in metres and aligned optional labels |
+| `open_boundaries_named` | list of `OpenBoundary(geometry, label)` copies |
 | `polygons_flat`, `open_boundaries_flat` | flattened Python lists for the Rust boundary |
 | `constraints`, `constraints_m` | normalized `ConstraintLine` list and internal `(metric_line, tag)` tuples |
 | `constraints_flat` | flattened `(flat_coords, tag)` pairs passed to the Rust mesher |
@@ -134,10 +137,15 @@ EdgeFx(
     feature_grade=None,
     sanitize_fill=None,
     refinements=None,           # RefinementZone or dict entries (polygons/polylines)
+    nested=None,                # None = auto (refinements with h_target < h0), True/False
+    nested_boxes=None,          # explicit boxes: bbox 4-tuple, dict {geometry, spacing, tag}, geometry
+    nested_spacing=None,        # optional max spacing for auto-generated refinement patches
 )
 ```
 
 If no size component is selected (and no refinement zones are given), the grid is constant `h0`. Components are combined by elementwise minimum, sanitized, clamped into `[h0, max_el]` (or `[h0, max observed]` when `max_el` is `None`), optionally refined by `refinements`, clamped with the minimum refinement target (`min(h0, h_target)`), gradient-limited, then optionally CFL-limited.
+
+**Nested multi-resolution mode** (`v0.3.0`): when `grid_spacing` is omitted and at least one refinement has `h_target < h0`, `EdgeFx` automatically builds a coarse base grid plus one fine patch grid per refinement zone (or uses explicit `nested_boxes`). Each patch is covered by a halo large enough for a `grade`-limited transition, solved with its refinements, and coupled to the coarser field by a pinned gradient limiter (`_core.NestedSizeGrid.synchronize`) so patch boundaries join continuously and `|∇h| <= grade` holds globally. Explicit `grid_spacing=...` preserves the single-grid path. Sampling returns the finest patch containing the query point and always falls back to the base grid outside patches.
 
 ### `RefinementZone`
 
@@ -148,6 +156,7 @@ RefinementZone(
     buffer=0.0,                 # smoothstep transition distance outside the feature (m)
     kind=None,                  # "polygon" | "polyline" for raw arrays; auto for Shapely/GeoJSON
     tag=None,                   # optional diagnostic metadata
+    crs=None,                   # optional source CRS; WGS84 lon/lat auto-detected when omitted
 )
 ```
 
@@ -155,17 +164,19 @@ RefinementZone(
 - **Polyline zones:** a corridor of half-width `0.5 * h_target` around the polyline receives `h_target`; beyond the corridor, size blends back to background over `buffer`.
 - Multiple zones are combined by elementwise minimum without coarsening the background, then the final grid is gradient-limited so `|h_i − h_j| <= grade * d_ij` on every grid edge. `h_target` may be smaller than `h0`; use `grid_spacing` fine enough to resolve the zone. The combined field is available as component `"refine"`.
 - Raw NumPy arrays require `kind="polygon"` or `kind="polyline"` unless they are closed rings (first point repeated, which are treated as polygons). Polygon geometries may include holes.
+- `crs="EPSG:4326"` (or any `pyproj` CRS) reprojects WGS84 lon/lat arrays, Shapely geometries, or GeoJSON into the `GeoData` projected CRS; when `crs` is omitted, geographic-looking coordinates inside the domain bbox are auto-detected as WGS84 and reprojected.
 
 | Member | Description |
 | --- | --- |
-| `grid` | underlying Rust `_core.SizeGrid` |
-| `x`, `y`, `values` | coordinate axes and `(ny, nx)` target size values (m, true/geodesic lengths) |
+| `grid` | active Rust sizing source (`_core.SizeGrid` or `_core.NestedSizeGrid`) |
+| `is_nested`, `nested_grid`, `nested_patches` | nested-mode flag, `NestedSizeGrid` object, and patch metadata (`bbox`, `spacing`, `kind`, `tag`, `n_refinements`) |
+| `x`, `y`, `values` | base background grid axes and `(ny, nx)` target size values (m, true/geodesic lengths) |
 | `elevation` | `(ny, nx)` resampled bed elevation or `None` |
 | `component_names`, `component(name)` | active component grids (`dis`, `wl`, `slp`, `fs`, `ch`, `refine`) |
 | `refinements` | normalized `RefinementZone` list |
 | `scale_factor(points)`, `scale_factor_values` | local map scale `k(x,y)` sampled at metric points or on the sizing grid (all `1` for planar domains) |
-| `stats()` | `{"min", "max", "mean"}` in metres |
-| `sample(points)`, `__call__(points)` | bilinear interpolation at `(N,2)` metric points |
+| `stats()` | `{"min", "max", "mean"}` in metres across base and all nested patches |
+| `sample(points)`, `__call__(points)` | bilinear interpolation at `(N,2)` metric points using the finest containing patch |
 | `blend(other, weight)` | linear blend on the same sizing grid |
 | `nest_inside(nested, mask=None)` | replace sizes inside a nested domain/GeoData mask |
 | `gradient_iterations` | iterations used by the gradient limiter |
@@ -192,17 +203,22 @@ MeshGen(
     cleanup=True,
     validate_topology=True,
     title="oceanmesh-rs unstructured mesh",
+    fv_optimize=False,          # run finite-volume optimization after generation
+    fv_iterations=6,
+    fv_min_angle_deg=20.0,
+    fv_obtuse_angle_deg=120.0,
+    fv_smoothing=0.25,
 )
-mesh = meshgen.generate(title=None)   # alias: .run()
+mesh = meshgen.generate(title=None, progress=None)   # alias: .run()
 ```
 
 Generation stages:
 
-1. Resample exterior/hole rings at local size spacing; merge sub-grid boundary slivers, remove acute needles/self-approaches, and drop sub-grid islands/gaps. The filter domain is built from the exact simplified rings used as CDT constraints.
+1. Resample exterior/hole rings at local size spacing; merge sub-grid boundary slivers, remove acute needles/self-approaches, and drop sub-grid islands/gaps plus tiny separate water components smaller than `0.25 * h^2`. The filter domain is built from the exact simplified rings used as CDT constraints.
 2. Resample `GeoData` internal hard-constraint polylines at local size spacing, validate that they lie strictly inside water and do not intersect, and append them as CDT constraint edges with tagged `ConstraintGroup` metadata. Constraint nodes are locked on their polylines; interior nodes are kept clear of constraints and the domain boundary.
 3. Estimate the interior node count from water area and local sizing; place seedable adaptive Poisson-disk nodes (`SplitMix64`), and apply the local projection scale factor `k(x, y)` (`h_projected = h * k`) when the domain has a geographic projection.
 4. Repeat constrained Delaunay triangulation (`spade`), centroid-in-domain filtering, and damped spring + Laplacian relaxation until convergence.
-5. Cleanup (orientation, degenerate/duplicate removal, low-valence cavity repair, sliver edge flips, quality-guarded Laplacian smoothing) with constraint edges/vertices protected from flips, collapses, merges, and smoothing; assign open/land nodestrings from open-boundary polylines, validate topology and constraint-edge presence, and interpolate source bathymetry onto nodes.
+5. Cleanup (orientation, degenerate/duplicate removal, low-valence cavity repair, sliver edge flips, quality-guarded Laplacian smoothing) with constraint edges/vertices protected from flips, collapses, merges, and smoothing; assign labeled open/land nodestrings from open-boundary polylines, validate topology and constraint-edge presence, and interpolate source bathymetry onto nodes. `generate(progress=callback)` calls `callback(event)` with `{"stage", "iteration", "max_iterations", "displacement", "nodes", "elements"}` at `resample`, `poisson`, each `relax` iteration, and `finalize`; exceptions raised by the callback propagate out of `generate()`.
 
 ## Mesh
 
@@ -217,7 +233,7 @@ Generation stages:
 | `depth` | bathymetry depth `-z` (positive down) |
 | `crs` | current CRS string (`None` for planar meshes without a CRS) |
 | `elements` | `(m, 3)` uint32 CCW triangle connectivity |
-| `nodestrings` | list of `Nodestring(tag, nodes)` with `tag` in `{"open", "land"}` |
+| `nodestrings` | list of `Nodestring(tag, nodes, label=None)` with `tag` in `{"open", "land"}` and optional open-boundary labels |
 | `open_nodestrings`, `land_nodestrings` | filtered nodestring lists |
 | `constraint_groups` | list of `ConstraintGroup(tag, nodes, closed)` preserved internal breaklines |
 | `constraint_edges` | `(k, 2)` uint32 undirected internal constraint edges |
@@ -225,15 +241,19 @@ Generation stages:
 | `boundary_loops()` | list of ordered boundary loops |
 | `n_nodes`, `n_elements`, `title` | mesh metadata (`title` is settable) |
 | `total_area()` | sum of triangle areas (m²) |
-| `quality(dt=None)` | dict: area stats, min/median/mean angles, min/median/mean quality, max aspect ratio, mean/max skewness, `rx0`/`rx0_max`/`rx0_mean` (Beckmann–Haidvogel slope factor over wet edges), `cfl_dt` (gravity-wave CFL timestep, s), optional CFL min/max when `dt` is given |
+| `quality(dt=None)` | dict: area stats, min/median/max angles, min/median/mean quality, max aspect ratio, mean/max skewness, `obtuse_count`/`obtuse_fraction` (>120°), `fv_orthogonality_mean_deg`/`fv_orthogonality_max_deg` (centroid-to-face-normal deviation), `fv_circumcenter_offset_mean`/`fv_circumcenter_offset_max`, `rx0`/`rx0_max`/`rx0_mean`, `cfl_dt` (s), optional CFL min/max when `dt` is given |
 | `validate()` | `ValidationReport(valid, errors, n_boundary_edges, n_boundary_loops, n_components)` |
 | `orient_ccw()` | fix clockwise triangles in place |
 | `cleanup(smoothing_iterations=8, fix_low_valence=True, flip_slivers=True)` | cleanup report dict |
 | `smooth_bathymetry(max_rx0=0.2, max_iter=50, preserve_boundary=False)` | deterministic wet-node smoothing of `z` until `rx0 <= max_rx0`; returns `{"iterations", "initial_rx0", "final_rx0", "converged", "max_change_m"}` |
+| `optimize_fv(*, max_iter=6, obtuse_angle_deg=120.0, min_angle_deg=20.0, smoothing=0.25, flip_obtuse=True, smooth_interior=True)` | deterministic finite-volume cleanup: flips interior non-constraint obtuse diagonals and smooths free interior nodes toward area-weighted centroid/circumcenter targets while locking boundary and PSLG constraint edges; returns before/after flips, moves, obtuse counts, min angles, orthogonality metrics |
+| `clip(polygon, *, crs=None, validate=True)` | valid 2-manifold sub-mesh of elements whose centroids lie inside `polygon` (Shapely, GeoJSON, ring, or `(exterior, holes)`); reprojects when `crs` is given; preserves elevation, constraint tags, CRS, and open/land nodestring labels, rebuilding cut boundary as land |
+| `sample_raster(source, *, band=1, scale=1.0, offset=0.0, positive_down=False, resampling="bilinear", target_resolution=None, max_pixels=4_000_000, fill="mean", crs=None)` | bilinear nodal sampling of a multi-tile/directory/glob/VRT raster using the windowed loader; nodes are converted to WGS84 using `crs` or `mesh.crs`; `fill` accepts a number, `"mean"`, `"median"`, or `None` (NaN) |
+| `explore(output_html=None, *, title=None, max_elements=None)` | self-contained HTML diagnostic viewer coloring elements by `min_angle_deg`/`max_angle_deg`/`rx0`/`cfl_dt` with mesh-edge and constraint-edge overlays and hover metrics |
 | `interpolate_bathymetry(edgefx_or_grid, fill=0.0)` | Rust-side interpolation from an elevation grid |
 | `sample_bathymetry(geodata=None, fill=np.nan)` | sample source raster at mesh nodes |
-| `assign_nodestrings(open_boundaries=None)` | re-tag boundary nodestrings |
-| `set_nodestrings(items)` | replace nodestrings from `(tag, nodes)` pairs |
+| `assign_nodestrings(open_boundaries=None, *, labels=None)` | re-tag boundary nodestrings (uses `GeoData.open_boundary_labels` when available) |
+| `set_nodestrings(items)` | replace nodestrings from `Nodestring`, `(tag, nodes)`, or `(tag, nodes, label)` items |
 | `set_z(z)` | replace node bed elevations (positive up) |
 | `set_depth(values, positive_down=True)` | set bathymetry from depths (positive down) or elevations (positive up) |
 | `to_lonlat()` | copy reprojected to WGS84 longitude/latitude using `mesh.crs` |
@@ -268,6 +288,14 @@ Generation stages:
 
 `GeoData.projection_scale_factor(points_m)` computes the local conformal map scale `k = projected_length / geodesic_length` using `pyproj.Geod` finite differences on the inverse projection; planar domains without a geographic CRS return `1.0`. `EdgeFx` evaluates `k` on the sizing grid (`scale_factor_values`, `scale_factor(points)`), and `MeshGen` multiplies projected target sizes by `k` so that projected edge lengths `h * k` correspond to true geodesic edge lengths `h` at the projection center and outer corners of wide multi-degree domains. Planar domains are untouched (`k = 1`).
 
+### Nested sizing, labeled boundaries, and FV optimization (v0.3.0)
+
+- **Nested sizing:** `EdgeFx(..., nested=True)` or automatic nested mode creates one patch grid per `RefinementZone` (spacing = `h_target` or `nested_spacing`, halo covering `buffer + (local_background_max - h_target)/grade * 1.15 + 6 * spacing`) or explicit `nested_boxes` entries (`bbox` 4-tuple, or dict `{"geometry": ..., "spacing": ..., "tag": ...}`). Patches are synchronized coarse-to-fine with pinned perimeter values; perimeter nodes lying on the domain outer boundary are left unpinned so fine patches can transition to the edge. `EdgeFx.stats()`/`sample()` evaluate the composite nested field.
+- **Finite-volume optimization:** `mesh.optimize_fv(...)` runs deterministic passes of (1) obtuse-angle diagonal flips on interior non-constraint edges that strictly reduce the local maximum angle while respecting a minimum-angle floor and positive signed areas, and (2) centroid/circumcenter-aware interior node smoothing that improves local angle quality without violating positive areas or decreasing the floor. Boundary vertices and all constraint-group vertices/edges are locked, so `validate()` stays valid and `constraint_groups`/`constraint_edges` are unchanged. The returned report includes `iterations`, `flips`, `smoothed_moves`, before/after `obtuse_*`, `min_angle_*_deg`, and orthogonality mean/max.
+- **Sub-mesh clipping:** `mesh.clip(polygon, crs=...)` keeps triangles whose centroids lie inside the polygon, compacts used nodes and elevation, rebuilds boundary loops splitting open runs using the original open/land edge tags and labels (new cut edges become land), and keeps surviving contiguous constraint segments. The result is validated before return.
+- **Raster sampling:** `mesh.sample_raster(...)` accepts the same sources as `GeoData.from_files` (`GeoTIFF`, directory, glob, list, `.vrt`), converts projected nodes to WGS84 through `mesh.crs` (or an explicit `crs` override), reads a windowed/decimated mosaic covering the mesh bbox, samples bilinearly at pixel centers, and applies the requested nodata fallback. Use it for Manning's `n`, bottom roughness, or land-cover attributes per node.
+- **Diagnostics:** `mesh.explore(output_html=...)` returns/writes a standalone HTML page with embedded JSON arrays and canvas rendering; it needs no external JavaScript/CDN. Element color modes are `min_angle_deg`, `max_angle_deg`, `rx0`, and `cfl_dt`; constraint edges are overlaid in red with toggles for mesh edges/constraints and hover readouts.
+
 ### Coordinate and bathymetry sign conventions
 
 - Internal mesh storage: projected or lon/lat coordinates in `nodes`, bed elevation `z` positive up (negative below sea level).
@@ -287,16 +315,17 @@ Generation stages:
 
 Format details:
 
-- `fort.14`: legacy ADCIRC open/land boundary sections, grouped open-first then land; nodes numbered 1-based; depth = `-z`.
-- `.gr3`: SCHISM node/element lines plus nodestring section; first node of an open nodestring is written negative; depth = `-z`.
+- `fort.14`: legacy ADCIRC open/land boundary sections, grouped open-first then land; nodes numbered 1-based; depth = `-z`. Labeled nodestrings append an ADCIRC-safe `[nodestring i label: ...]` marker to the header line.
+- `.gr3`: SCHISM node/element lines plus nodestring section; first node of an open nodestring is written negative; depth = `-z`. Labeled nodestrings append a `# [nodestring i label: ...]` comment.
 - `.2dm`: `MESH2D`, `E3T`, `ND`, and `NS` lines; `NS` first node negative for open boundaries; elevation stored directly.
-- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2); node/element records are compatible with WAVEWATCH III `READMSH`.
+- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2); node/element records are compatible with WAVEWATCH III `READMSH`. Labeled nodestrings are preserved in a Gmsh `$Comments` block of `nodestring <i> label: ... nodes: ...` lines.
+- `mike21`: boundary lines append `# [nodestring i label: ...]` when labeled; unknown labels are ignored by MIKE readers.
 - `ww3obc`: comment header plus lines `element_index n_tags tag node_id` (`tag = 2`, 1-based node ids) for WAVEWATCH III `READMSHOBC`.
 - `fvcom`: `Node Number = N` / `Cell Number = M` headers, 1-based nodes and triangles, `_dep.dat` with `X Y depth`, `_obc.dat` with `OBC Node Number = K` and lines `index node_id 1`.
 - `mike21`: `[MESH]` (`version`, `node_count`, `element_count`, `boundary_count`), `[NODES]` (`id x y z`), `[ELEMENTS]` (`id n1 n2 n3`), `[BOUNDARIES]` (`id type n_nodes node...`, type 1 land / 2 open).
 - `triangle`: `.node` header `N 2 1 1` with `id x y attr marker` (marker 1 open, 2 land, 0 interior); `.ele` header `M 3 0` with `id n1 n2 n3`.
 - SWAN boundary export: comment header plus one row `x1 y1 x2 y2 n_nodes` per open nodestring.
-- UGRID 1.0: `mesh2d` topology variable with `cf_role="mesh_topology"`, `topology_dimension=2`, node/face/edge coordinates, 0-based `mesh2d_face_nodes`/`mesh2d_edge_nodes`/`mesh2d_face_edges` connectivities, CRS variable (`grid_mapping="crs"`), and `mesh2d_depth` / `mesh2d_bed_elevation` / `mesh2d_bathymetry` node variables under `Conventions = "CF-1.8 UGRID-1.0"`.
+- UGRID 1.0: `mesh2d` topology variable with `cf_role="mesh_topology"`, `topology_dimension=2`, node/face/edge coordinates, 0-based `mesh2d_face_nodes`/`mesh2d_edge_nodes`/`mesh2d_face_edges` connectivities, CRS variable (`grid_mapping="crs"`), and `mesh2d_depth` / `mesh2d_bed_elevation` / `mesh2d_bathymetry` node variables under `Conventions = "CF-1.8 UGRID-1.0"`. Boundary nodestrings are also written as `mesh2d_nodestring_nodes` (0-based, -1 padded), `mesh2d_nodestring_type` (0 land / 1 open), and, when labeled, `mesh2d_nodestring_label` (UTF-8 character variable) referenced from the topology attributes.
 
 ## Top-level geometry helpers
 
@@ -375,6 +404,9 @@ seed = 7
 max_iter = 12
 max_points = 80000
 cleanup = true
+nested = true                    # optional; default auto when a refinement h_target < h0
+fv_optimize = false              # optional finite-volume orthogonality pass
+fv_iterations = 6                # optional FV iterations (default 6)
 formats = ["fort14", "gr3", "2dm", "msh", "swan"]  # also: mesh, triangle, fvcom, ww3obc; default ["fort14", "gr3"]
 
 # Bathymetry: either a constant elevation or a north-up 2-D elevation grid.
@@ -382,7 +414,11 @@ constant_elevation = -50.0
 # elevation = [[-10.0, -11.0], [-12.0, -13.0]]   # row 0 = north
 # elevation_bounds = [west, south, east, north]  # defaults to domain bbox
 
-open_boundaries = [ [ [0.0, 0.0], [12000.0, 0.0] ] ]
+# Unlabeled legacy form or named (labeled) form:
+open_boundaries = [
+  [ [0.0, 0.0], [12000.0, 0.0] ],
+  { points = [ [12000.0, 0.0], [12000.0, 12000.0] ], label = "east_open" }
+]
 
 # Optional localized refinement zones (polygons and/or polylines).
 [[refinements]]
@@ -406,7 +442,7 @@ exterior = [ [0.0, 0.0], [12000.0, 0.0], [12000.0, 12000.0], [0.0, 12000.0] ]
 holes = [ [ [4000.0, 4000.0], [8000.0, 4000.0], [8000.0, 8000.0], [4000.0, 8000.0] ] ]
 ```
 
-Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygons`/`polylines` geometry; each `[[constraints]]` entry accepts `points` and an optional `tag`. Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, min/median angles, and mean quality.
+Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygons`/`polylines` geometry; each `[[constraints]]` entry accepts `points` and an optional `tag`. With `nested = true` (or automatically when a refinement `h_target < h0`), the CLI builds a coarse regional grid plus one nested patch per refinement with a gradient-limited halo, mirroring Python `EdgeFx`. `open_boundaries` entries may be raw point lists or tables with `points` and an optional `label`; labels are preserved in `fort.14`, `.gr3`, `.msh`, and `.mesh` outputs. `fv_optimize = true` runs `optimize_fv` after meshing (before/after optional elevation interpolation) while protecting boundary and constraint edges. Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, nested status, min/median angles, mean quality, obtuse count, `rx0`, and `cfl_dt`.
 
 ## Verification and benchmarks
 
@@ -416,9 +452,10 @@ Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygon
   - SMS `.2dm` is validated by a standalone strict parser in the test suite (`meshio` 5.3.5 does not implement an SMS 2DM reader): counts, 1-based indices, 2-manifold edges, authoritative bed elevation, and signed open-boundary nodestrings.
   - ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM (`_grd.dat`/`_dep.dat`/`_obc.dat`), MIKE 21 `.mesh`, Triangle `.node`/`.ele`, WW3 `.obc`, and SWAN boundary exports are checked against independent header/index/sign/boundary-tag assertions.
 - `tests/test_v02_features.py` covers localized polygon/polyline refinement zones (target lengths and global gradient limits), tagged hard-constraint preservation and cleanup protection, and wide-domain true geodesic edge-length accuracy under projection scale-factor correction; Rust unit/`proptest` tests cover the same invariants.
+- `tests/test_v03_features.py` plus Rust unit/`proptest` and CLI integration tests cover nested patch gradient limits/determinism, auto-CRS refinement/constraint inputs, named open-boundary label round-trips across `fort.14`/`.gr3`/`.msh`/MIKE 21/UGRID, multi-tile `sample_raster` nodata fallbacks, FV quality diagnostics and constraint-safe `optimize_fv`, planar/geographic `clip`, self-contained `explore` HTML, and progress callbacks.
 - Benchmark runners and recorded results live in [`benchmarks/`](../benchmarks/):
   - `benchmarks/run_benchmarks.py` — Sunda Strait / Banten at coarse/medium/high resolution (wall time, throughput, peak RSS, quality).
-  - `benchmarks/run_topobathy_benchmark.py` — Merak–Anyer high-resolution DEMNAS + BATNAS topobathy preset (windowed tiles, smoothing, `rx0`, `CFL dt`).
+  - `benchmarks/run_topobathy_benchmark.py` — Merak–Anyer high-resolution DEMNAS + BATNAS topobathy preset and the nested `merak_port` preset (35 m/140 m patches, named boundaries, breakwater constraint, FV optimization, smoothing, `rx0`, `CFL dt`).
   - `benchmarks/results/benchmarks.{json,md}`, `topobathy_benchmarks.{json,md}`, `benchmark_plot.png`, and `comparison.md` (isolated `CHLNDDEV/oceanmesh` install attempt and environment friction).
 
 ## License

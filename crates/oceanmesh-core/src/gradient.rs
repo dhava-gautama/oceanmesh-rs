@@ -189,6 +189,125 @@ pub fn limgrad_grid(
     Ok(pops)
 }
 
+/// Gradient-limit a regular grid with pinned boundary nodes.
+///
+/// Pinned nodes keep their values while unpinned neighbours are adjusted so
+/// `|h_i - h_j| <= grade * length_ij` holds on every adjacent grid edge. This
+/// is used to couple fine nested patches to a coarse background grid while
+/// preserving exact values on the patch perimeter.
+pub fn limgrad_grid_pinned(
+    x: &[f64],
+    y: &[f64],
+    h: &mut [f64],
+    grade: f64,
+    max_iter: usize,
+    pinned: &[bool],
+) -> Result<usize> {
+    if grade < 0.0 || !grade.is_finite() {
+        return Err(MeshError::InvalidInput(
+            "gradient grade must be finite and non-negative".into(),
+        ));
+    }
+    let nx = x.len();
+    let ny = y.len();
+    if nx < 2 || ny < 2 {
+        return Err(MeshError::InvalidInput(
+            "gradient grid requires at least 2x2 nodes".into(),
+        ));
+    }
+    if h.len() != nx * ny {
+        return Err(MeshError::InvalidInput(
+            "h length does not match grid dimensions".into(),
+        ));
+    }
+    if pinned.len() != nx * ny {
+        return Err(MeshError::InvalidInput(
+            "pinned mask length does not match grid dimensions".into(),
+        ));
+    }
+    if h.iter().any(|v| !v.is_finite()) {
+        return Err(MeshError::InvalidInput(
+            "cannot gradient-limit non-finite grid values".into(),
+        ));
+    }
+    for i in 1..nx {
+        if x[i] <= x[i - 1] {
+            return Err(MeshError::InvalidInput(
+                "x coordinates must be strictly increasing".into(),
+            ));
+        }
+    }
+    for j in 1..ny {
+        if y[j] <= y[j - 1] {
+            return Err(MeshError::InvalidInput(
+                "y coordinates must be strictly increasing".into(),
+            ));
+        }
+    }
+
+    let dx: Vec<f64> = (0..nx - 1).map(|i| x[i + 1] - x[i]).collect();
+    let dy: Vec<f64> = (0..ny - 1).map(|j| y[j + 1] - y[j]).collect();
+    let n = nx * ny;
+    let mut queue: VecDeque<usize> = (0..n).collect();
+    let mut in_queue = vec![true; n];
+    let mut pops = 0usize;
+
+    while let Some(idx) = queue.pop_front() {
+        in_queue[idx] = false;
+        pops += 1;
+        if pops > max_iter {
+            return Err(MeshError::GradientNotConverged(max_iter));
+        }
+        let ix = idx % nx;
+        let iy = idx / nx;
+        let mut changed_self = false;
+        let mut relax = |neighbor: usize, len: f64, h: &mut [f64], queue: &mut VecDeque<usize>| {
+            let limit = grade * len;
+            let tol = 1.0e-13 * h[idx].abs().max(h[neighbor].abs()).max(1.0);
+            if h[idx] > h[neighbor] + limit + tol {
+                if !pinned[idx] {
+                    h[idx] = h[neighbor] + limit;
+                    changed_self = true;
+                } else if !pinned[neighbor] {
+                    h[neighbor] = h[idx] - limit;
+                    if !in_queue[neighbor] {
+                        in_queue[neighbor] = true;
+                        queue.push_back(neighbor);
+                    }
+                }
+            } else if h[neighbor] > h[idx] + limit + tol {
+                if !pinned[neighbor] {
+                    h[neighbor] = h[idx] + limit;
+                    if !in_queue[neighbor] {
+                        in_queue[neighbor] = true;
+                        queue.push_back(neighbor);
+                    }
+                } else if !pinned[idx] {
+                    h[idx] = h[neighbor] - limit;
+                    changed_self = true;
+                }
+            }
+        };
+        if ix > 0 {
+            relax(idx - 1, dx[ix - 1], h, &mut queue);
+        }
+        if ix + 1 < nx {
+            relax(idx + 1, dx[ix], h, &mut queue);
+        }
+        if iy > 0 {
+            relax(idx - nx, dy[iy - 1], h, &mut queue);
+        }
+        if iy + 1 < ny {
+            relax(idx + nx, dy[iy], h, &mut queue);
+        }
+        if changed_self && !in_queue[idx] {
+            in_queue[idx] = true;
+            queue.push_back(idx);
+        }
+    }
+    Ok(pops)
+}
+
 /// Gradient-limit a regular grid with a per-node grade field. Each edge uses the
 /// smaller grade of its two endpoints, which enforces both nodal limits.
 pub fn limgrad_grid_field(

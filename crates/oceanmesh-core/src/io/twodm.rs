@@ -130,6 +130,7 @@ pub fn parse(text: &str) -> Result<Mesh> {
         nodestrings.push(Nodestring {
             tag,
             nodes: ns_nodes,
+            label: None,
         });
     }
     let mut mesh = Mesh::new(title, nodes, z, elements).map_err(MeshError::Parse)?;

@@ -29,6 +29,7 @@ class RefinementZone:
     buffer: float = 0.0
     kind: str | None = None
     tag: str | None = None
+    crs: Any | None = None
 
     def __post_init__(self) -> None:
         h = float(self.h_target)
@@ -125,7 +126,71 @@ def _split_refinement_geometry(
     raise ValueError("refinement kind must be 'polygon' or 'polyline'")
 
 
-def _normalize_refinements(refinements: Any | None) -> list[dict[str, Any]]:
+def _refinement_arrays(polygons, polylines) -> list[np.ndarray]:
+    arrays: list[np.ndarray] = [ext.reshape(-1, 2) for ext, _ in polygons]
+    for _, holes in polygons:
+        arrays.extend(h.reshape(-1, 2) for h in holes)
+    arrays.extend(line.reshape(-1, 2) for line in polylines)
+    return arrays
+
+
+def _looks_lonlat_for(geodata: GeoData | None, arrays: list[np.ndarray]) -> bool:
+    if geodata is None or not geodata._has_geographic_projection():
+        return False
+    if geodata.bbox_lonlat is None or geodata.projection is None:
+        return False
+    pts = np.vstack(arrays)
+    if pts[:, 0].min() < -180.0 or pts[:, 0].max() > 180.0:
+        return False
+    if pts[:, 1].min() < -90.0 or pts[:, 1].max() > 90.0:
+        return False
+    lon_min, lat_min, lon_max, lat_max = geodata.bbox_lonlat
+    span_lon = max(lon_max - lon_min, 1e-6)
+    span_lat = max(lat_max - lat_min, 1e-6)
+    margin = 0.5 * max(span_lon, span_lat)
+    return (
+        pts[:, 0].min() >= lon_min - margin
+        and pts[:, 0].max() <= lon_max + margin
+        and pts[:, 1].min() >= lat_min - margin
+        and pts[:, 1].max() <= lat_max + margin
+    )
+
+
+def _reproject_refinement_arrays(
+    polygons,
+    polylines,
+    source_crs: Any,
+    geodata: GeoData,
+) -> tuple[list[tuple[np.ndarray, list[np.ndarray]]], list[np.ndarray]]:
+    if geodata.projection is None:
+        raise ValueError("reprojecting refinement zones requires a GeoData projection")
+    try:
+        from pyproj import CRS, Transformer
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "Reprojecting refinement zones requires pyproj: install oceanmesh-rs[geo]"
+        ) from exc
+    src = CRS.from_user_input(source_crs)
+    dst = CRS.from_user_input(geodata.projection)
+    if src == dst:
+        return polygons, polylines
+    transformer = Transformer.from_crs(src, dst, always_xy=True)
+
+    def transform(arr: np.ndarray) -> np.ndarray:
+        x, y = transformer.transform(arr[:, 0], arr[:, 1])
+        out = np.ascontiguousarray(np.column_stack([x, y]), dtype=np.float64)
+        if not np.isfinite(out).all():
+            raise ValueError("refinement geometry reprojection produced non-finite coordinates")
+        return out
+
+    new_polys = [(transform(ext), [transform(hole) for hole in holes]) for ext, holes in polygons]
+    new_lines = [transform(line) for line in polylines]
+    return new_polys, new_lines
+
+
+def _normalize_refinements(
+    refinements: Any | None, geodata: GeoData | None = None
+) -> list[dict[str, Any]]:
     if refinements is None:
         return []
     if isinstance(refinements, (RefinementZone, dict)):
@@ -138,7 +203,7 @@ def _normalize_refinements(refinements: Any | None) -> list[dict[str, Any]]:
                 "refinements must be a RefinementZone, dict, or iterable of them"
             ) from exc
     normalized: list[dict[str, Any]] = []
-    allowed = {"geometry", "h_target", "buffer", "kind", "tag"}
+    allowed = {"geometry", "h_target", "buffer", "kind", "tag", "crs"}
     for item in items:
         if isinstance(item, RefinementZone):
             zone = item
@@ -154,15 +219,37 @@ def _normalize_refinements(refinements: Any | None) -> list[dict[str, Any]]:
                 buffer=float(item.get("buffer", 0.0)),
                 kind=item.get("kind"),
                 tag=item.get("tag"),
+                crs=item.get("crs"),
             )
         else:
             raise TypeError(f"unsupported refinement specification: {type(item)!r}")
         polygons, polylines = _split_refinement_geometry(zone.geometry, zone.kind)
         if not polygons and not polylines:
             raise ValueError("refinement geometry is empty")
+        source_crs = zone.crs
+        if source_crs is None and geodata is not None:
+            arrays = _refinement_arrays(polygons, polylines)
+            if _looks_lonlat_for(geodata, arrays):
+                source_crs = "EPSG:4326"
+        if source_crs is not None and geodata is not None:
+            polygons, polylines = _reproject_refinement_arrays(
+                polygons, polylines, source_crs, geodata
+            )
+        bbox_pts = [ext.reshape(-1, 2) for ext, _ in polygons]
+        for _, holes in polygons:
+            bbox_pts.extend(h.reshape(-1, 2) for h in holes)
+        bbox_pts.extend(line.reshape(-1, 2) for line in polylines)
+        stacked = np.vstack(bbox_pts)
+        bbox = (
+            float(stacked[:, 0].min()),
+            float(stacked[:, 1].min()),
+            float(stacked[:, 0].max()),
+            float(stacked[:, 1].max()),
+        )
         normalized.append(
             {
                 "zone": zone,
+                "bbox": bbox,
                 "polygons": [
                     (ext.ravel().tolist(), [hole.ravel().tolist() for hole in holes])
                     for ext, holes in polygons
@@ -171,6 +258,82 @@ def _normalize_refinements(refinements: Any | None) -> list[dict[str, Any]]:
             }
         )
     return normalized
+
+
+def _normalize_nested_boxes(
+    nested_boxes: Any | None,
+    default_spacing: float,
+    override_spacing: float | None,
+) -> list[dict[str, Any]]:
+    if nested_boxes is None:
+        return []
+    if (
+        isinstance(nested_boxes, dict)
+        or hasattr(nested_boxes, "geom_type")
+        or (isinstance(nested_boxes, np.ndarray) and nested_boxes.ndim == 1)
+    ):
+        items = [nested_boxes]
+    elif isinstance(nested_boxes, (list, tuple)):
+        if len(nested_boxes) == 0:
+            return []
+        if len(nested_boxes) == 4 and all(
+            isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in nested_boxes
+        ):
+            items = [nested_boxes]
+        else:
+            items = list(nested_boxes)
+    else:
+        items = [nested_boxes]
+    out: list[dict[str, Any]] = []
+    for item in items:
+        kind = None
+        tag = None
+        spacing = None
+        if isinstance(item, dict):
+            if "geometry" not in item:
+                raise ValueError("nested box dict requires 'geometry'")
+            allowed = {"geometry", "spacing", "kind", "tag"}
+            extra = set(item) - allowed
+            if extra:
+                raise ValueError(f"unknown nested box keys: {sorted(extra)}")
+            geom = item["geometry"]
+            spacing = item.get("spacing")
+            kind = item.get("kind")
+            tag = item.get("tag")
+        else:
+            geom = item
+        if isinstance(geom, (tuple, list, np.ndarray)) and np.asarray(geom).ndim == 1:
+            arr = np.asarray(geom, dtype=np.float64)
+            if arr.size == 4 and np.isfinite(arr).all():
+                x0, y0, x1, y1 = (float(v) for v in arr)
+                bbox = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+            else:
+                raise ValueError("nested box bbox must contain 4 finite numbers")
+        else:
+            polys, lines = _split_refinement_geometry(geom, kind)
+            if not polys and not lines:
+                raise ValueError("nested box geometry is empty")
+            pts: list[np.ndarray] = [ext.reshape(-1, 2) for ext, _ in polys]
+            for _, holes in polys:
+                pts.extend(h.reshape(-1, 2) for h in holes)
+            pts.extend(line.reshape(-1, 2) for line in lines)
+            stacked = np.vstack(pts)
+            bbox = (
+                float(stacked[:, 0].min()),
+                float(stacked[:, 1].min()),
+                float(stacked[:, 0].max()),
+                float(stacked[:, 1].max()),
+            )
+        if spacing is None:
+            spacing_value = (
+                float(override_spacing) if override_spacing is not None else float(default_spacing)
+            )
+        else:
+            spacing_value = float(spacing)
+        if not np.isfinite(spacing_value) or spacing_value <= 0.0:
+            raise ValueError("nested box spacing must be positive and finite")
+        out.append({"bbox": bbox, "spacing": spacing_value, "tag": tag})
+    return out
 
 
 class EdgeFx:
@@ -221,6 +384,9 @@ class EdgeFx:
         feature_grade: float | None = None,
         sanitize_fill: float | None = None,
         refinements: Any | None = None,
+        nested: bool | None = None,
+        nested_boxes: Any | None = None,
+        nested_spacing: float | None = None,
     ) -> None:
         if not np.isfinite(h0) or h0 <= 0.0:
             raise ValueError("h0 must be positive and finite")
@@ -231,6 +397,10 @@ class EdgeFx:
         spacing = float(grid_spacing) if grid_spacing is not None else float(h0)
         if not np.isfinite(spacing) or spacing <= 0.0:
             raise ValueError("grid_spacing must be positive and finite")
+        if nested_spacing is not None:
+            nested_spacing = float(nested_spacing)
+            if not np.isfinite(nested_spacing) or nested_spacing <= 0.0:
+                raise ValueError("nested_spacing must be positive and finite")
         if (
             wl is not None or slp is not None or ch is not None or dt is not None
         ) and not geodata.has_elevation:
@@ -242,106 +412,90 @@ class EdgeFx:
         self.grade = float(grade)
         self.spacing = spacing
         self.period = period
-        refinement_items = _normalize_refinements(refinements)
-        self.refinements = [item["zone"] for item in refinement_items]
-        self._components: dict[str, _core.SizeGrid] = {}
-        self._base_grid = _core.SizeGrid.from_bounds(*geodata.bounds, spacing)
-
-        elev_values = geodata.elevation_grid(self._base_grid)
-        self._elev_grid: _core.SizeGrid | None = None
-        if elev_values is not None:
-            self._elev_grid = _core.SizeGrid(self._base_grid.x(), self._base_grid.y(), elev_values)
-
-        if dis is not None:
-            self._components["dis"] = self._base_grid.shoreline_distance(
-                geodata.polygons_flat, self.h0, float(dis), self.max_el
-            )
-        if wl is not None:
-            assert self._elev_grid is not None
-            self._components["wl"] = self._base_grid.wavelength(
-                self._elev_grid, float(wl), None if period is None else float(period)
-            )
-        if slp is not None:
-            assert self._elev_grid is not None
-            self._components["slp"] = self._base_grid.slope(
-                self._elev_grid, float(slp), int(slope_smooth)
-            )
-        if fs is not None:
-            fg = self.grade if feature_grade is None else float(feature_grade)
-            self._components["fs"] = self._base_grid.feature_size(
-                geodata.polygons_flat, self.h0, float(fs), fg
-            )
-        if ch is not None:
-            if channels is None:
-                raise ValueError("ch requires explicit `channels` polylines")
-            assert self._elev_grid is not None
-            flat_lines = [
-                np.asarray(line, dtype=np.float64).reshape(-1).tolist() for line in channels
-            ]
-            buffer = (
-                float(channel_buffer)
-                if channel_buffer is not None
-                else max(3.0 * float(min_el_ch), 2.0 * self.h0)
-            )
-            self._components["ch"] = self._base_grid.channel(
-                self._elev_grid,
-                flat_lines,
-                float(ch),
-                float(min_el_ch),
-                buffer,
-            )
-
-        fill = (
-            float(sanitize_fill)
-            if sanitize_fill is not None
-            else (self.max_el if self.max_el is not None else self.h0)
-        )
-        if not self._components:
-            grid = self._base_grid.copy()
-            grid.sanitize(float(sanitize_fill) if sanitize_fill is not None else self.h0)
-        else:
-            names = list(self._components)
-            grid = self._components[names[0]].copy()
-            for name in names[1:]:
-                grid = grid.min_with(self._components[name])
-            grid.sanitize(fill)
-
-        _, grid_max, _ = grid.stats()
-        upper = self.max_el if self.max_el is not None else max(self.h0, float(grid_max))
-        grid.clamp_bounds(self.h0, max(upper, self.h0))
-        if refinement_items:
-            refine_grids = []
-            effective_min = self.h0
-            for item in refinement_items:
-                zone: RefinementZone = item["zone"]
-                refine_grids.append(
-                    self._base_grid.refinement_zone(
-                        background=grid,
-                        polygons=item["polygons"],
-                        h_target=float(zone.h_target),
-                        buffer=float(zone.buffer),
-                        polylines=item["polylines"],
-                    )
-                )
-                effective_min = min(effective_min, float(zone.h_target))
-            refine = refine_grids[0].copy()
-            for rgrid in refine_grids[1:]:
-                refine = refine.min_with(rgrid)
-            self._components["refine"] = refine
-            grid = grid.min_with(refine)
-            grid.clamp_bounds(effective_min, max(upper, self.h0))
         self._max_iter = int(max_iter)
-        self.gradient_iterations = int(grid.limit_gradient(self.grade, self._max_iter))
-
-        if dt is not None:
-            assert self._elev_grid is not None
-            grid.limit_cfl(self._elev_grid, float(dt), float(min_cr), float(max_cr))
-
-        self._grid = grid
-        self._scale_grid = self.geodata.scale_factor_grid(self._base_grid)
         self.dt = None if dt is None else float(dt)
         self.min_cr = float(min_cr)
         self.max_cr = float(max_cr)
+        refinement_items = _normalize_refinements(refinements, geodata)
+        self.refinements = [item["zone"] for item in refinement_items]
+        self._opts: dict[str, Any] = {
+            "dis": dis,
+            "fs": fs,
+            "wl": wl,
+            "slp": slp,
+            "ch": ch,
+            "min_el_ch": min_el_ch,
+            "period": period,
+            "slope_smooth": slope_smooth,
+            "channel_buffer": channel_buffer,
+            "channels": channels,
+            "feature_grade": feature_grade,
+            "sanitize_fill": sanitize_fill,
+        }
+        min_h_target = min(
+            (float(item["zone"].h_target) for item in refinement_items), default=self.h0
+        )
+        auto_nested = grid_spacing is None and bool(refinement_items) and min_h_target < self.h0
+        use_nested = (auto_nested or nested_boxes is not None) if nested is None else bool(nested)
+        if use_nested and not refinement_items and nested_boxes is None:
+            raise ValueError("nested=True requires refinements or nested_boxes")
+
+        self._components: dict[str, _core.SizeGrid] = {}
+        self._patch_meta: list[dict[str, Any]] = []
+        self._nested_grid: Any | None = None
+        if use_nested:
+            base_grid, base_size, base_elev, base_components, base_iters, upper = self._solve_grid(
+                geodata.bounds, spacing, [], None
+            )
+            patch_specs = self._build_patch_specs(
+                refinement_items, nested_boxes, nested_spacing, base_grid, upper
+            )
+            patch_grids: list[_core.SizeGrid] = []
+            patch_iters = 0
+            for spec in patch_specs:
+                pgrid, _, _, _, piters, _ = self._solve_grid(
+                    spec["bbox"], spec["spacing"], spec["refinements"], upper
+                )
+                patch_grids.append(pgrid)
+                patch_iters += piters
+            nested_obj = _core.NestedSizeGrid(base_grid, patch_grids)
+            total_nodes = int(base_grid.nx) * int(base_grid.ny) + sum(
+                int(g.nx) * int(g.ny) for g in patch_grids
+            )
+            limit = self._max_iter if self._max_iter > 0 else max(100_000, total_nodes * 40)
+            sync_iters = int(nested_obj.synchronize(float(self.grade), int(limit)))
+            self._nested_grid = nested_obj
+            self._size_source: Any = nested_obj
+            self._grid = base_grid
+            self._base_grid = base_size
+            self._elev_grid = base_elev
+            self._components = base_components
+            self._upper = float(upper)
+            self.gradient_iterations = base_iters + patch_iters + sync_iters
+            self._patch_meta = [
+                {
+                    "bbox": tuple(float(v) for v in spec["bbox"]),
+                    "spacing": float(spec["spacing"]),
+                    "kind": spec["kind"],
+                    "tag": spec.get("tag"),
+                    "n_refinements": len(spec["refinements"]),
+                }
+                for spec in patch_specs
+            ]
+            del patch_grids
+        else:
+            grid, base_size, elev_grid, components, iters, upper = self._solve_grid(
+                geodata.bounds, spacing, refinement_items, None
+            )
+            self._grid = grid
+            self._base_grid = base_size
+            self._elev_grid = elev_grid
+            self._components = components
+            self._upper = float(upper)
+            self._size_source = grid
+            self.gradient_iterations = iters
+
+        self._scale_grid = self.geodata.scale_factor_grid(self._base_grid)
         self.params: dict[str, Any] = {
             "h0": self.h0,
             "max_el": self.max_el,
@@ -358,13 +512,241 @@ class EdgeFx:
             "min_cr": min_cr,
             "max_cr": max_cr,
             "refinements": len(refinement_items),
+            "nested": self._nested_grid is not None,
+            "n_patches": len(self._patch_meta),
+            "nested_spacing": nested_spacing,
         }
         self._values_cache: np.ndarray | None = None
 
+    def _solve_grid(
+        self,
+        bounds: tuple[float, float, float, float],
+        spacing: float,
+        refinement_items: list[dict[str, Any]],
+        upper_override: float | None,
+    ) -> tuple[_core.SizeGrid, _core.SizeGrid, Any, dict[str, _core.SizeGrid], int, float]:
+        opts = self._opts
+        local_base = _core.SizeGrid.from_bounds(*bounds, spacing)
+        elev_values = self.geodata.elevation_grid(local_base)
+        elev_grid: _core.SizeGrid | None = None
+        if elev_values is not None:
+            elev_grid = _core.SizeGrid(local_base.x(), local_base.y(), elev_values)
+        components: dict[str, _core.SizeGrid] = {}
+        if opts["dis"] is not None:
+            components["dis"] = local_base.shoreline_distance(
+                self.geodata.polygons_flat, self.h0, float(opts["dis"]), self.max_el
+            )
+        if opts["wl"] is not None:
+            assert elev_grid is not None
+            components["wl"] = local_base.wavelength(
+                elev_grid,
+                float(opts["wl"]),
+                None if opts["period"] is None else float(opts["period"]),
+            )
+        if opts["slp"] is not None:
+            assert elev_grid is not None
+            components["slp"] = local_base.slope(
+                elev_grid, float(opts["slp"]), int(opts["slope_smooth"])
+            )
+        if opts["fs"] is not None:
+            fg = self.grade if opts["feature_grade"] is None else float(opts["feature_grade"])
+            components["fs"] = local_base.feature_size(
+                self.geodata.polygons_flat, self.h0, float(opts["fs"]), fg
+            )
+        if opts["ch"] is not None:
+            if opts["channels"] is None:
+                raise ValueError("ch requires explicit `channels` polylines")
+            assert elev_grid is not None
+            flat_lines = [
+                np.asarray(line, dtype=np.float64).reshape(-1).tolist() for line in opts["channels"]
+            ]
+            buffer = (
+                float(opts["channel_buffer"])
+                if opts["channel_buffer"] is not None
+                else max(3.0 * float(opts["min_el_ch"]), 2.0 * self.h0)
+            )
+            components["ch"] = local_base.channel(
+                elev_grid,
+                flat_lines,
+                float(opts["ch"]),
+                float(opts["min_el_ch"]),
+                buffer,
+            )
+
+        fill = (
+            float(opts["sanitize_fill"])
+            if opts["sanitize_fill"] is not None
+            else (self.max_el if self.max_el is not None else self.h0)
+        )
+        if not components:
+            grid = local_base.copy()
+            grid.sanitize(
+                float(opts["sanitize_fill"]) if opts["sanitize_fill"] is not None else self.h0
+            )
+        else:
+            names = list(components)
+            grid = components[names[0]].copy()
+            for name in names[1:]:
+                grid = grid.min_with(components[name])
+            grid.sanitize(fill)
+        _, grid_max, _ = grid.stats()
+        if upper_override is None:
+            upper = self.max_el if self.max_el is not None else max(self.h0, float(grid_max))
+        else:
+            upper = upper_override
+        grid.clamp_bounds(self.h0, max(upper, self.h0))
+        if refinement_items:
+            refine_grids = []
+            effective_min = self.h0
+            for item in refinement_items:
+                zone: RefinementZone = item["zone"]
+                refine_grids.append(
+                    local_base.refinement_zone(
+                        background=grid,
+                        polygons=item["polygons"],
+                        h_target=float(zone.h_target),
+                        buffer=float(zone.buffer),
+                        polylines=item["polylines"],
+                    )
+                )
+                effective_min = min(effective_min, float(zone.h_target))
+            refine = refine_grids[0].copy()
+            for rgrid in refine_grids[1:]:
+                refine = refine.min_with(rgrid)
+            components["refine"] = refine
+            grid = grid.min_with(refine)
+            grid.clamp_bounds(effective_min, max(upper, self.h0))
+        limit = (
+            self._max_iter if self._max_iter > 0 else max(100_000, int(grid.nx) * int(grid.ny) * 40)
+        )
+        iters = int(grid.limit_gradient(self.grade, int(limit)))
+        if self.dt is not None:
+            assert elev_grid is not None
+            grid.limit_cfl(
+                elev_grid,
+                float(self.dt),
+                float(self.min_cr),
+                float(self.max_cr),
+            )
+        return grid, local_base, elev_grid, components, iters, float(upper)
+
+    def _build_patch_specs(
+        self,
+        refinement_items: list[dict[str, Any]],
+        nested_boxes: Any | None,
+        nested_spacing: float | None,
+        base_size: _core.SizeGrid,
+        base_upper: float,
+    ) -> list[dict[str, Any]]:
+        domain = self.geodata.bounds
+        default_box_spacing = self.spacing / 4.0
+        box_specs = _normalize_nested_boxes(nested_boxes, default_box_spacing, nested_spacing)
+        specs: list[dict[str, Any]] = []
+        covered: set[int] = set()
+        bx = np.asarray(base_size.x(), dtype=np.float64)
+        by = np.asarray(base_size.y(), dtype=np.float64)
+        bvals = np.asarray(base_size.values(), dtype=np.float64).reshape(len(by), len(bx))
+
+        def local_max_bg(bbox: tuple[float, float, float, float]) -> float:
+            x0, y0, x1, y1 = bbox
+            xmask = (bx >= x0) & (bx <= x1)
+            ymask = (by >= y0) & (by <= y1)
+            candidates: list[np.ndarray] = []
+            if xmask.any() and ymask.any():
+                block = bvals[np.ix_(ymask, xmask)]
+                candidates.append(block[np.isfinite(block)].ravel())
+            gx = np.linspace(x0, x1, 3)
+            gy = np.linspace(y0, y1, 3)
+            mx, my = np.meshgrid(gx, gy)
+            samples = np.asarray(base_size.interpolate(mx.ravel(), my.ravel()), dtype=np.float64)
+            candidates.append(samples[np.isfinite(samples)])
+            stacked = np.concatenate(candidates) if candidates else np.array([])
+            if stacked.size == 0:
+                return float(base_upper)
+            return float(stacked.max())
+
+        for box in box_specs:
+            bbox = box["bbox"]
+            x0 = max(domain[0], bbox[0])
+            y0 = max(domain[1], bbox[1])
+            x1 = min(domain[2], bbox[2])
+            y1 = min(domain[3], bbox[3])
+            if x1 <= x0 or y1 <= y0:
+                continue
+            matched: list[dict[str, Any]] = []
+            for i, item in enumerate(refinement_items):
+                rb = item["bbox"]
+                if rb[0] <= x1 and rb[2] >= x0 and rb[1] <= y1 and rb[3] >= y0:
+                    matched.append(item)
+                    covered.add(i)
+            specs.append(
+                {
+                    "bbox": (x0, y0, x1, y1),
+                    "spacing": float(box["spacing"]),
+                    "refinements": matched,
+                    "kind": "explicit",
+                    "tag": box.get("tag"),
+                }
+            )
+
+        for i, item in enumerate(refinement_items):
+            if i in covered:
+                continue
+            zone: RefinementZone = item["zone"]
+            x0, y0, x1, y1 = item["bbox"]
+            h_t = float(zone.h_target)
+            buffer = float(zone.buffer)
+            spacing = h_t if nested_spacing is None else min(h_t, float(nested_spacing))
+            spacing = max(spacing, 1e-6)
+            margin = buffer + 6.0 * spacing
+            for _ in range(6):
+                bx0 = max(domain[0], x0 - margin)
+                by0 = max(domain[1], y0 - margin)
+                bx1 = min(domain[2], x1 + margin)
+                by1 = min(domain[3], y1 + margin)
+                local_max = local_max_bg((bx0, by0, bx1, by1))
+                if self.grade > 0.0:
+                    needed = buffer + max(0.0, local_max - h_t) / self.grade * 1.15 + 6.0 * spacing
+                else:
+                    needed = buffer + 6.0 * spacing
+                if needed <= margin + 0.25 * spacing:
+                    margin = max(margin, needed)
+                    break
+                margin = needed
+            bbox = (
+                max(domain[0], x0 - margin),
+                max(domain[1], y0 - margin),
+                min(domain[2], x1 + margin),
+                min(domain[3], y1 + margin),
+            )
+            specs.append(
+                {
+                    "bbox": bbox,
+                    "spacing": spacing,
+                    "refinements": [item],
+                    "kind": "refinement",
+                    "tag": zone.tag,
+                }
+            )
+        return specs
+
     @property
-    def grid(self) -> _core.SizeGrid:
-        """The underlying Rust sizing grid."""
-        return self._grid
+    def grid(self) -> Any:
+        """The active Rust sizing source (``SizeGrid`` or ``NestedSizeGrid``)."""
+        return self._size_source
+
+    @property
+    def nested_grid(self) -> Any | None:
+        """Underlying ``NestedSizeGrid`` when nested patches are active."""
+        return self._nested_grid
+
+    @property
+    def is_nested(self) -> bool:
+        return self._nested_grid is not None
+
+    @property
+    def nested_patches(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._patch_meta]
 
     @property
     def nx(self) -> int:
@@ -392,7 +774,7 @@ class EdgeFx:
 
     @property
     def scale_factor_values(self) -> np.ndarray:
-        """Local projection scale factor ``k`` on the sizing grid (1 for planar)."""
+        """Local projection scale factor ``k`` on the background sizing grid."""
         return np.asarray(self._scale_grid.values(), dtype=np.float64).reshape(self.ny, self.nx)
 
     def scale_factor(self, points: Any) -> Any:
@@ -421,14 +803,17 @@ class EdgeFx:
         )
 
     def stats(self) -> dict[str, float]:
-        vmin, vmax, mean = self._grid.stats()
+        if self._nested_grid is not None:
+            vmin, vmax, mean = self._nested_grid.stats()
+        else:
+            vmin, vmax, mean = self._grid.stats()
         return {"min": float(vmin), "max": float(vmax), "mean": float(mean)}
 
     def sample(self, points: Any) -> Any:
         pts = np.asarray(points, dtype=np.float64)
         single = pts.ndim == 1
         flat = pts.reshape(-1, 2)
-        vals = np.asarray(self._grid.interpolate(flat[:, 0], flat[:, 1]), dtype=np.float64)
+        vals = np.asarray(self._size_source.interpolate(flat[:, 0], flat[:, 1]), dtype=np.float64)
         return float(vals[0]) if single else vals
 
     def __call__(self, points: Any) -> Any:
@@ -438,16 +823,23 @@ class EdgeFx:
         obj = object.__new__(EdgeFx)
         obj.__dict__.update(self.__dict__)
         obj._grid = grid
+        obj._size_source = grid
+        obj._nested_grid = None
+        obj._patch_meta = []
         obj._values_cache = None
         return obj
 
     def blend(self, other: EdgeFx, weight: float) -> EdgeFx:
         """Linear blend with another EdgeFx on the same sizing grid."""
+        if self.is_nested or other.is_nested:
+            raise ValueError("blend is only supported for single-grid EdgeFx instances")
         grid = self._grid.blend(other.grid, float(weight))
         return self._clone_with_grid(grid)
 
     def nest_inside(self, nested: EdgeFx, mask: Any | None = None) -> EdgeFx:
         """Replace sizes inside a nested domain mask with another EdgeFx."""
+        if self.is_nested or nested.is_nested:
+            raise ValueError("nest_inside is only supported for single-grid EdgeFx instances")
         if isinstance(mask, GeoData):
             polygons_flat = mask.polygons_flat
         elif mask is None:
@@ -463,7 +855,8 @@ class EdgeFx:
     def __repr__(self) -> str:
         stats = self.stats()
         active = ",".join(self.component_names) or "constant"
+        suffix = f", patches={len(self._patch_meta)}" if self.is_nested else ""
         return (
             f"EdgeFx(components=[{active}], h0={self.h0:g}, "
-            f"min={stats['min']:.2f}, max={stats['max']:.2f})"
+            f"min={stats['min']:.2f}, max={stats['max']:.2f}{suffix})"
         )

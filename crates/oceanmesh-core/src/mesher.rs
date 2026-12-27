@@ -14,8 +14,8 @@ use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 
 use crate::error::{MeshError, Result};
 use crate::geometry::{
-    point_segment_distance, ring_area, segments_intersect, signed_area, DomainIndex, MultiPolygon,
-    Point, Polygon,
+    point_segment_distance, ring_area, ring_centroid, segments_intersect, signed_area, DomainIndex,
+    MultiPolygon, Point, Polygon,
 };
 use crate::mesh::{CleanupParams, ConstraintGroup, Mesh};
 use crate::sizing::SizeFn;
@@ -55,6 +55,8 @@ pub struct MeshGenParams {
     pub cleanup_params: CleanupParams,
     /// Mesh title.
     pub title: String,
+    /// Optional labels corresponding to each open-boundary polyline.
+    pub open_boundary_labels: Vec<Option<String>>,
 }
 
 impl Default for MeshGenParams {
@@ -76,6 +78,7 @@ impl Default for MeshGenParams {
             validate_topology: true,
             cleanup_params: CleanupParams::default(),
             title: "oceanmesh-rs unstructured mesh".into(),
+            open_boundary_labels: Vec::new(),
         }
     }
 }
@@ -94,6 +97,17 @@ impl ConstraintPolyline {
             tag: tag.into(),
         }
     }
+}
+
+/// Progress event emitted during mesh generation.
+#[derive(Clone, Debug)]
+pub struct MeshProgress {
+    pub stage: &'static str,
+    pub iteration: usize,
+    pub max_iterations: usize,
+    pub displacement: f64,
+    pub nodes: usize,
+    pub elements: usize,
 }
 
 /// Mesh generator facade.
@@ -139,6 +153,26 @@ pub fn generate_mesh_with_constraints(
     constraints_input: &[ConstraintPolyline],
     size: &dyn SizeFn,
     params: &MeshGenParams,
+) -> Result<Mesh> {
+    generate_mesh_with_constraints_progress(
+        domain,
+        open_boundaries,
+        constraints_input,
+        size,
+        params,
+        None,
+    )
+}
+
+/// Generate a mesh with internal constraints and an optional progress callback.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_mesh_with_constraints_progress(
+    domain: &MultiPolygon,
+    open_boundaries: &[Vec<Point>],
+    constraints_input: &[ConstraintPolyline],
+    size: &dyn SizeFn,
+    params: &MeshGenParams,
+    mut progress: Option<&mut dyn FnMut(&MeshProgress)>,
 ) -> Result<Mesh> {
     validate_params(params)?;
     let cleaned = clean_domain(domain)?;
@@ -187,6 +221,17 @@ pub fn generate_mesh_with_constraints(
     };
     let boundary_points = points.clone();
 
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&MeshProgress {
+            stage: "resample",
+            iteration: 0,
+            max_iterations: params.max_iter,
+            displacement: 0.0,
+            nodes: points.len(),
+            elements: 0,
+        });
+    }
+
     // 2. Estimate the target interior node count from the domain area.
     let estimated_total = estimate_node_count(&index, &bbox, size, fallback_size, min_size);
     let interior_target = (estimated_total - first_movable as f64).max(0.0);
@@ -211,8 +256,19 @@ pub fn generate_mesh_with_constraints(
         constraint_tree.as_ref(),
     )?;
     points.extend(interior);
+    if let Some(cb) = progress.as_deref_mut() {
+        cb(&MeshProgress {
+            stage: "poisson",
+            iteration: 0,
+            max_iterations: params.max_iter,
+            displacement: 0.0,
+            nodes: points.len(),
+            elements: 0,
+        });
+    }
 
     // 4. Force-equilibrium iterations with constrained Delaunay retriangulation.
+
     let mut displacement = f64::INFINITY;
     let mut stable = 0usize;
     let mut cached_elements: Vec<[u32; 3]> = Vec::new();
@@ -244,6 +300,16 @@ pub fn generate_mesh_with_constraints(
         } else {
             stable = 0;
         }
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(&MeshProgress {
+                stage: "relax",
+                iteration: iteration + 1,
+                max_iterations: params.max_iter,
+                displacement: max_disp,
+                nodes: points.len(),
+                elements: cached_elements.len(),
+            });
+        }
         if iteration + 1 >= params.min_iterations && stable >= params.stable_iterations {
             break;
         }
@@ -269,7 +335,10 @@ pub fn generate_mesh_with_constraints(
     if params.cleanup {
         mesh.cleanup(&params.cleanup_params);
     }
-    mesh.assign_nodestrings_from_open_boundaries(open_boundaries);
+    mesh.assign_nodestrings_from_open_boundaries_labeled(
+        open_boundaries,
+        &params.open_boundary_labels,
+    );
     if params.validate_topology {
         let report = mesh.validate();
         if !report.is_valid() {
@@ -278,6 +347,16 @@ pub fn generate_mesh_with_constraints(
                 report.errors.join("; ")
             )));
         }
+    }
+    if let Some(cb) = progress {
+        cb(&MeshProgress {
+            stage: "finalize",
+            iteration: params.max_iter,
+            max_iterations: params.max_iter,
+            displacement: displacement.min(f64::MAX),
+            nodes: mesh.nodes.len(),
+            elements: mesh.elements.len(),
+        });
     }
     let _ = boundary_count;
     Ok(mesh)
@@ -565,6 +644,21 @@ fn resample_boundary(
     let mut constraints: Vec<[usize; 2]> = Vec::new();
     let mut filter_polygons: Vec<Polygon> = Vec::with_capacity(domain.polygons.len());
     for poly in &domain.polygons {
+        // Drop water components too small to hold even a single element at
+        // their local target spacing (tiny DEM ponds, isolated wet pixels).
+        let sample_point = ring_centroid(&poly.exterior).unwrap_or_else(|| {
+            let mut b = poly
+                .bbox()
+                .unwrap_or(crate::geometry::BBox::new(0.0, 0.0, 0.0, 0.0));
+            if !b.min_x.is_finite() {
+                b = crate::geometry::BBox::new(0.0, 0.0, 0.0, 0.0);
+            }
+            b.center()
+        });
+        let h_poly = sample_size(size, sample_point, fallback, min_size) * fill_factor;
+        if poly.area() < 0.25 * h_poly * h_poly {
+            continue;
+        }
         let exterior = resample_ring(&poly.exterior, size, fallback, min_size, fill_factor, 3);
         if exterior.len() < 3 || !ring_is_simple(&exterior) {
             return Err(MeshError::Geometry(
@@ -914,11 +1008,30 @@ fn triangulate(
     index: &DomainIndex,
 ) -> Result<Vec<[u32; 3]>> {
     let vertices: Vec<Point2<f64>> = points.iter().map(|p| Point2::new(p.x, p.y)).collect();
-    let cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::bulk_load_cdt(
+    let mut conflicts: Vec<[usize; 2]> = Vec::new();
+    let cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::try_bulk_load_cdt(
         vertices,
         constraints.to_vec(),
+        |edge| conflicts.push(edge),
     )
     .map_err(|e| MeshError::Meshing(format!("constrained Delaunay failed: {e:?}")))?;
+    if !conflicts.is_empty() {
+        let details: Vec<String> = conflicts
+            .iter()
+            .take(4)
+            .map(|[a, b]| {
+                format!(
+                    "[{a},{b}] ({:.3},{:.3})->({:.3},{:.3})",
+                    points[*a].x, points[*a].y, points[*b].x, points[*b].y
+                )
+            })
+            .collect();
+        return Err(MeshError::Meshing(format!(
+            "constrained Delaunay encountered {} conflicting constraint edge(s): {}",
+            conflicts.len(),
+            details.join("; ")
+        )));
+    }
 
     let mut pos_to_index: BTreeMap<(u64, u64), u32> = BTreeMap::new();
     for (i, p) in points.iter().enumerate() {

@@ -21,6 +21,7 @@ pub fn parse(text: &str) -> Result<Mesh> {
     let mut z: Vec<f64> = Vec::new();
     let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
     let mut raw_elements: Vec<(i32, Vec<i64>, Vec<i64>)> = Vec::new();
+    let mut comment_labels: Vec<(String, Vec<i64>)> = Vec::new();
     let mut saw_format = false;
 
     while i < lines.len() {
@@ -101,8 +102,30 @@ pub fn parse(text: &str) -> Result<Mesh> {
                     raw_elements.push((etype, tags, conn));
                 }
             }
+            "$Comments" => {
+                while i < lines.len() {
+                    let l = lines[i].trim();
+                    i += 1;
+                    if l == "$EndComments" {
+                        break;
+                    }
+                    if let Some(rest) = l.strip_prefix("nodestring ") {
+                        if let Some((_idx_txt, after)) = rest.split_once(" label: ") {
+                            if let Some((label, nodes_txt)) = after.rsplit_once(" nodes: ") {
+                                let ids: Vec<i64> = nodes_txt
+                                    .split_whitespace()
+                                    .filter_map(|t| t.parse::<i64>().ok())
+                                    .collect();
+                                if !ids.is_empty() {
+                                    comment_labels.push((label.to_string(), ids));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "$EndNodes" | "$EndElements" | "$PhysicalNames" | "$EndPhysicalNames"
-            | "$EndMeshFormat" => {}
+            | "$EndMeshFormat" | "$EndComments" => {}
             _ => {
                 // Skip unknown sections until their matching $End... line.
                 if line.starts_with('$') && line != "$End" {
@@ -150,20 +173,49 @@ pub fn parse(text: &str) -> Result<Mesh> {
             _ => {}
         }
     }
-    let nodestrings = chain_nodestrings(&line_edges);
+    let line_edge_keys: BTreeSet<(u32, u32)> =
+        line_edges.iter().map(|&(_, a, b)| edge_key(a, b)).collect();
+    let mut edge_labels: BTreeMap<(u32, u32), String> = BTreeMap::new();
+    for (label, ext_ids) in comment_labels {
+        let mapped: Option<Vec<u32>> = ext_ids
+            .iter()
+            .map(|id| id_map.get(id).map(|&v| v as u32))
+            .collect();
+        let Some(mapped) = mapped else {
+            continue;
+        };
+        let n = mapped.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let a = mapped[i];
+            let b = mapped[(i + 1) % n];
+            let key = edge_key(a, b);
+            if (i + 1 < n || line_edge_keys.contains(&key)) && line_edge_keys.contains(&key) {
+                edge_labels.insert(key, label.clone());
+            }
+        }
+    }
+    let nodestrings = chain_nodestrings(&line_edges, &edge_labels);
     let mut mesh = Mesh::new("Gmsh mesh", nodes, z, elements).map_err(MeshError::Parse)?;
     mesh.nodestrings = nodestrings;
     Ok(mesh)
 }
 
-fn chain_nodestrings(edges: &[(BoundaryTag, u32, u32)]) -> Vec<Nodestring> {
+type LabeledEdgeGroup = (BoundaryTag, Option<String>);
+
+fn chain_nodestrings(
+    edges: &[(BoundaryTag, u32, u32)],
+    edge_labels: &BTreeMap<(u32, u32), String>,
+) -> Vec<Nodestring> {
     let mut out = Vec::new();
-    for tag in [BoundaryTag::Open, BoundaryTag::Land] {
-        let grouped: Vec<(u32, u32)> = edges
-            .iter()
-            .filter(|(t, _, _)| *t == tag)
-            .map(|&(_, a, b)| (a, b))
-            .collect();
+    let mut groups: BTreeMap<LabeledEdgeGroup, Vec<(u32, u32)>> = BTreeMap::new();
+    for &(tag, a, b) in edges {
+        let label = edge_labels.get(&edge_key(a, b)).cloned();
+        groups.entry((tag, label)).or_default().push((a, b));
+    }
+    for ((tag, label), grouped) in groups {
         if grouped.is_empty() {
             continue;
         }
@@ -213,7 +265,11 @@ fn chain_nodestrings(edges: &[(BoundaryTag, u32, u32)]) -> Vec<Nodestring> {
                 }
             }
             if chain.len() >= 2 {
-                out.push(Nodestring { tag, nodes: chain });
+                out.push(Nodestring {
+                    tag,
+                    nodes: chain,
+                    label: label.clone(),
+                });
             }
         }
     }
@@ -273,6 +329,24 @@ pub fn format_msh(mesh: &Mesh) -> Result<String> {
     let _ = writeln!(out, "1 2 \"open_boundary\"");
     let _ = writeln!(out, "2 1 \"ocean\"");
     let _ = writeln!(out, "$EndPhysicalNames");
+    let labeled: Vec<(usize, &Nodestring)> = mesh
+        .nodestrings
+        .iter()
+        .enumerate()
+        .filter(|(_, ns)| ns.label.is_some() && ns.nodes.len() >= 2)
+        .collect();
+    if !labeled.is_empty() {
+        let _ = writeln!(out, "$Comments");
+        for (idx, ns) in &labeled {
+            let label = ns.label.as_deref().unwrap_or("");
+            let _ = write!(out, "nodestring {} label: {} nodes:", idx, label);
+            for &node in &ns.nodes {
+                let _ = write!(out, " {}", node + 1);
+            }
+            out.push('\n');
+        }
+        let _ = writeln!(out, "$EndComments");
+    }
     let _ = writeln!(out, "$Nodes");
     let _ = writeln!(out, "{}", mesh.nodes.len());
     for (i, (p, &zv)) in mesh.nodes.iter().zip(&mesh.z).enumerate() {

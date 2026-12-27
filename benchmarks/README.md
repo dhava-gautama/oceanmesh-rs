@@ -7,8 +7,11 @@ the real shallow-shelf to deep-trench bathymetry transition.
 
 `run_topobathy_benchmark.py` benchmarks the high-resolution Merak–Anyer
 (northern Sunda Strait) DEMNAS + BATNAS topobathy preset (`h0 = 60 m`,
-`max_el = 3000 m`, 0 m contour domain) and reports bathymetry-smoothing,
-`rx0`, and `CFL dt` diagnostics.
+`max_el = 3000 m`, 0 m contour domain) and the nested `merak_port` preset
+(regional `h0 = 900 m` → `max_el = 2800 m` with 35 m Merak Port / Pulau Merak
+Besar and 140 m Merak–Bakauheni ferry-corridor refinement patches, named open
+boundaries, a breakwater constraint, and FV optimization), reporting
+bathymetry-smoothing, `rx0`, and `CFL dt` diagnostics.
 
 ## Reproduce
 
@@ -29,7 +32,7 @@ tiles, a directory, glob, or VRT (raw tiles are never committed):
 ```bash
 export DEMNAS_DIR=/path/to/demnas_tiles
 export BATNAS_DIR=/path/to/batnas_tiles
-python benchmarks/run_topobathy_benchmark.py
+python benchmarks/run_topobathy_benchmark.py --resolution high merak_port
 ```
 
 Each benchmark case runs in a fresh Python subprocess so peak RSS comes from
@@ -37,7 +40,7 @@ Each benchmark case runs in a fresh Python subprocess so peak RSS comes from
 `benchmarks/results/`:
 
 - `benchmarks.json`, `benchmarks.md` — full Sunda/Banten records and summary table
-- `topobathy_benchmarks.json`, `topobathy_benchmarks.md` — Merak–Anyer DEMNAS + BATNAS preset
+- `topobathy_benchmarks.json`, `topobathy_benchmarks.md` — Merak–Anyer DEMNAS + BATNAS and nested Merak Port presets
 - `benchmark_plot.png` — runtime/throughput/quality chart
 - `comparison.md` — isolated `CHLNDDEV/oceanmesh` install attempt and environment friction
 

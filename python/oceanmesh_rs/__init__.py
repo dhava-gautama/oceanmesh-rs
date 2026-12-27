@@ -6,7 +6,7 @@ The public API follows the four OceanMesh2D stages: :class:`GeoData` →
 
 from ._core import __version__
 from .edgefx import EdgeFx, RefinementZone
-from .geodata import ConstraintLine, GeoData
+from .geodata import ConstraintLine, GeoData, OpenBoundary
 from .geometry import dpoly, inpoly, limgrad
 from .meshgen import MeshGen
 from .msh import ConstraintGroup, Mesh, Nodestring, ValidationReport
@@ -19,6 +19,7 @@ __all__ = [
     "Mesh",
     "MeshGen",
     "Nodestring",
+    "OpenBoundary",
     "RefinementZone",
     "ValidationReport",
     "__version__",

@@ -68,10 +68,12 @@ mod tests {
             Nodestring {
                 tag: BoundaryTag::Open,
                 nodes: vec![0, 1],
+                label: None,
             },
             Nodestring {
                 tag: BoundaryTag::Land,
                 nodes: vec![1, 2],
+                label: None,
             },
         ];
         let text = format_ww3_obc(&mesh);

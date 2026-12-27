@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use oceanmesh_core::geometry::{DomainIndex, MultiPolygon, Point, Polygon};
 use oceanmesh_core::io::{write_mesh, MeshFormat};
+use oceanmesh_core::mesh::FvOptimizeParams;
 use oceanmesh_core::mesher::{generate_mesh_with_constraints, ConstraintPolyline, MeshGenParams};
 use oceanmesh_core::sizing::{
     combine_min, feature_size, refinement_zone_size, shoreline_distance_size, slope_size,
-    wavelength_size, SizeGrid,
+    wavelength_size, NestedSizeGrid, SizeFn, SizeGrid,
 };
 use serde::Deserialize;
 
@@ -48,6 +49,20 @@ struct ConstraintConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NamedOpenBoundaryConfig {
+    points: Vec<[f64; 2]>,
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OpenBoundaryConfig {
+    Points(Vec<[f64; 2]>),
+    Named(NamedOpenBoundaryConfig),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GenerateConfig {
     pub name: Option<String>,
     pub title: Option<String>,
@@ -72,13 +87,16 @@ struct GenerateConfig {
     pub elevation_bounds: Option<[f64; 4]>,
     pub polygons: Vec<PolygonConfig>,
     #[serde(default)]
-    pub open_boundaries: Vec<Vec<[f64; 2]>>,
+    pub open_boundaries: Vec<OpenBoundaryConfig>,
     #[serde(default)]
     pub refinements: Vec<RefinementConfig>,
     #[serde(default)]
     pub constraints: Vec<ConstraintConfig>,
     #[serde(default)]
     pub formats: Vec<String>,
+    pub nested: Option<bool>,
+    pub fv_optimize: Option<bool>,
+    pub fv_iterations: Option<usize>,
 }
 
 fn load_config(path: &Path) -> Result<GenerateConfig, String> {
@@ -161,18 +179,26 @@ fn ring_area(ring: &[Point]) -> f64 {
     oceanmesh_core::geometry::ring_signed_area(ring).abs()
 }
 
-fn build_open_boundaries(config: &GenerateConfig) -> Result<Vec<Vec<Point>>, String> {
-    config
-        .open_boundaries
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            if line.len() < 2 {
-                return Err(format!("open boundary {i} needs at least 2 points"));
-            }
-            Ok(line.iter().map(|p| Point::new(p[0], p[1])).collect())
-        })
-        .collect()
+type OpenBoundaries = (Vec<Vec<Point>>, Vec<Option<String>>);
+
+fn build_open_boundaries(config: &GenerateConfig) -> Result<OpenBoundaries, String> {
+    let mut lines = Vec::new();
+    let mut labels = Vec::new();
+    for (i, item) in config.open_boundaries.iter().enumerate() {
+        let (pts, label) = match item {
+            OpenBoundaryConfig::Points(pts) => (pts, None),
+            OpenBoundaryConfig::Named(named) => (&named.points, named.label.clone()),
+        };
+        if pts.len() < 2 {
+            return Err(format!("open boundary {i} needs at least 2 points"));
+        }
+        if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+            return Err(format!("open boundary {i} contains non-finite values"));
+        }
+        lines.push(pts.iter().map(|p| Point::new(p[0], p[1])).collect());
+        labels.push(label);
+    }
+    Ok((lines, labels))
 }
 
 fn build_refinements(config: &GenerateConfig) -> Result<Vec<RefinementSpec>, String> {
@@ -311,36 +337,33 @@ fn sample_elevation_grid(
     }))
 }
 
-fn build_size_grid(
+fn solve_local_grid(
     config: &GenerateConfig,
-    domain: &MultiPolygon,
-    bbox: oceanmesh_core::geometry::BBox,
+    index: &DomainIndex,
+    bounds: oceanmesh_core::geometry::BBox,
+    spacing: f64,
     refinements: &[RefinementSpec],
-) -> Result<(SizeGrid, Option<SizeGrid>), String> {
-    if !(config.h0.is_finite() && config.h0 > 0.0) {
-        return Err("h0 must be positive and finite".into());
-    }
-    if let Some(max_el) = config.max_el {
-        if !max_el.is_finite() || max_el < config.h0 {
-            return Err("max_el must be finite and >= h0".into());
-        }
-    }
+    upper_override: Option<f64>,
+    domain_bbox: oceanmesh_core::geometry::BBox,
+) -> Result<(SizeGrid, Option<SizeGrid>, f64), String> {
     let grade = config.grade.unwrap_or(0.20);
-    if !(grade.is_finite() && grade >= 0.0) {
-        return Err("grade must be finite and non-negative".into());
-    }
-    let base = SizeGrid::from_bounds(bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y, config.h0)
-        .map_err(|e| e.to_string())?;
-    let elevation = sample_elevation_grid(config, &base, bbox)?;
+    let base = SizeGrid::from_bounds(
+        bounds.min_x,
+        bounds.min_y,
+        bounds.max_x,
+        bounds.max_y,
+        spacing,
+    )
+    .map_err(|e| e.to_string())?;
+    let elevation = sample_elevation_grid(config, &base, domain_bbox)?;
     let needs_elevation = config.wl.is_some() || config.slp.is_some() || config.dt.is_some();
     if needs_elevation && elevation.is_none() {
         return Err("wl/slp/dt sizing requires constant_elevation or elevation".into());
     }
-    let index = DomainIndex::new(domain.clone());
     let mut components: Vec<SizeGrid> = Vec::new();
     if let Some(dis) = config.dis {
         components.push(
-            shoreline_distance_size(&base, &index, config.h0, dis, config.max_el)
+            shoreline_distance_size(&base, index, config.h0, dis, config.max_el)
                 .map_err(|e| e.to_string())?,
         );
     }
@@ -363,7 +386,7 @@ fn build_size_grid(
     }
     if let Some(fs) = config.fs {
         components
-            .push(feature_size(&base, &index, config.h0, fs, grade).map_err(|e| e.to_string())?);
+            .push(feature_size(&base, index, config.h0, fs, grade).map_err(|e| e.to_string())?);
     }
     let fill = config.max_el.unwrap_or(config.h0);
     let mut grid = if components.is_empty() {
@@ -377,7 +400,8 @@ fn build_size_grid(
         combined
     };
     let (_, grid_max, _) = grid.stats();
-    let upper = config.max_el.unwrap_or(grid_max.max(config.h0));
+    let upper = upper_override.unwrap_or(config.max_el.unwrap_or(grid_max.max(config.h0)));
+    let upper = upper.max(config.h0);
     grid.clamp_bounds(config.h0, upper);
     if !refinements.is_empty() {
         let mut effective_min = config.h0;
@@ -415,7 +439,106 @@ fn build_size_grid(
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok((grid, elevation))
+    Ok((grid, elevation, upper))
+}
+
+fn refinement_bbox(zone: &RefinementSpec) -> Result<(f64, f64, f64, f64), String> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut add = |p: Point| {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    };
+    for poly in &zone.polygons {
+        for p in &poly.exterior {
+            add(*p);
+        }
+    }
+    for line in &zone.polylines {
+        for p in line {
+            add(*p);
+        }
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return Err("refinement zone has no geometry".into());
+    }
+    Ok((min_x, min_y, max_x, max_y))
+}
+
+type SizeSourceResult = (Box<dyn SizeFn>, Option<SizeGrid>, bool);
+
+fn build_size_source(
+    config: &GenerateConfig,
+    domain: &MultiPolygon,
+    bbox: oceanmesh_core::geometry::BBox,
+    refinements: &[RefinementSpec],
+) -> Result<SizeSourceResult, String> {
+    if !(config.h0.is_finite() && config.h0 > 0.0) {
+        return Err("h0 must be positive and finite".into());
+    }
+    if let Some(max_el) = config.max_el {
+        if !max_el.is_finite() || max_el < config.h0 {
+            return Err("max_el must be finite and >= h0".into());
+        }
+    }
+    let grade = config.grade.unwrap_or(0.20);
+    if !(grade.is_finite() && grade >= 0.0) {
+        return Err("grade must be finite and non-negative".into());
+    }
+    let index = DomainIndex::new(domain.clone());
+    let auto_nested = !refinements.is_empty() && refinements.iter().any(|r| r.h_target < config.h0);
+    let use_nested = config.nested.unwrap_or(auto_nested);
+    if use_nested {
+        if refinements.is_empty() {
+            return Err("nested = true requires at least one [[refinements]] entry".into());
+        }
+        let (base_grid, base_elev, upper) =
+            solve_local_grid(config, &index, bbox, config.h0, &[], None, bbox)?;
+        let mut patch_grids = Vec::with_capacity(refinements.len());
+        for (i, zone) in refinements.iter().enumerate() {
+            let (x0, y0, x1, y1) = refinement_bbox(zone)?;
+            let h_t = zone.h_target;
+            let spacing = h_t.max(1e-6);
+            let margin = if grade > 0.0 {
+                zone.buffer + (upper - h_t).max(0.0) / grade * 1.15 + 6.0 * spacing
+            } else {
+                zone.buffer + 6.0 * spacing
+            };
+            let bx0 = (x0 - margin).max(bbox.min_x);
+            let by0 = (y0 - margin).max(bbox.min_y);
+            let bx1 = (x1 + margin).min(bbox.max_x);
+            let by1 = (y1 + margin).min(bbox.max_y);
+            if bx1 <= bx0 || by1 <= by0 {
+                return Err(format!("refinement {i} patch has empty bounds"));
+            }
+            let patch_bounds = oceanmesh_core::geometry::BBox::new(bx0, by0, bx1, by1);
+            let (pgrid, _, _) = solve_local_grid(
+                config,
+                &index,
+                patch_bounds,
+                spacing,
+                std::slice::from_ref(zone),
+                Some(upper),
+                bbox,
+            )?;
+            patch_grids.push(pgrid);
+        }
+        let total_nodes = base_grid.len() + patch_grids.iter().map(SizeGrid::len).sum::<usize>();
+        let mut nested = NestedSizeGrid::new(base_grid, patch_grids).map_err(|e| e.to_string())?;
+        let limit = total_nodes.saturating_mul(40).max(100_000);
+        nested
+            .synchronize_gradient(grade, limit)
+            .map_err(|e| e.to_string())?;
+        Ok((Box::new(nested), base_elev, true))
+    } else {
+        let (grid, elev, _) =
+            solve_local_grid(config, &index, bbox, config.h0, refinements, None, bbox)?;
+        Ok((Box::new(grid), elev, false))
+    }
 }
 
 fn format_target(
@@ -441,13 +564,14 @@ fn format_target(
 pub fn run_generate(config_path: &Path, out_dir: &Path) -> Result<String, String> {
     let config = load_config(config_path)?;
     let domain = build_domain(&config)?;
-    let open_boundaries = build_open_boundaries(&config)?;
+    let (open_boundaries, open_boundary_labels) = build_open_boundaries(&config)?;
     let bbox = domain
         .bbox()
         .ok_or_else(|| "domain has no bounding box".to_string())?;
     let refinements = build_refinements(&config)?;
     let constraints = build_constraints(&config)?;
-    let (size_grid, elevation) = build_size_grid(&config, &domain, bbox, &refinements)?;
+    let (size_source, elevation, nested_used) =
+        build_size_source(&config, &domain, bbox, &refinements)?;
     let name = config.name.clone().unwrap_or_else(|| "mesh".to_string());
     let params = MeshGenParams {
         max_iter: config.max_iter.unwrap_or(50),
@@ -458,18 +582,26 @@ pub fn run_generate(config_path: &Path, out_dir: &Path) -> Result<String, String
             .title
             .clone()
             .unwrap_or_else(|| "oceanmesh-rs CLI mesh".to_string()),
+        open_boundary_labels,
         ..MeshGenParams::default()
     };
     let mut mesh = generate_mesh_with_constraints(
         &domain,
         &open_boundaries,
         &constraints,
-        &size_grid,
+        size_source.as_ref(),
         &params,
     )
     .map_err(|e| e.to_string())?;
     if let Some(elev) = &elevation {
         mesh.interpolate_bathymetry(elev, 0.0);
+    }
+    if config.fv_optimize.unwrap_or(false) {
+        let fv_params = FvOptimizeParams {
+            max_iter: config.fv_iterations.unwrap_or(6),
+            ..FvOptimizeParams::default()
+        };
+        mesh.optimize_fv(&fv_params);
     }
     let report = mesh.validate();
     if !report.is_valid() {
@@ -497,12 +629,16 @@ pub fn run_generate(config_path: &Path, out_dir: &Path) -> Result<String, String
     }
     let quality = mesh.quality(None);
     Ok(format!(
-        "generated {} nodes / {} elements | min_angle={:.2} deg median_min_angle={:.2} deg mean_quality={:.3} | outputs: {}",
+        "generated {} nodes / {} elements | nested={} | min_angle={:.2} deg median_min_angle={:.2} deg mean_quality={:.3} obtuse={} rx0={:.4} cfl_dt={:.3}s | outputs: {}",
         mesh.n_nodes(),
         mesh.n_elements(),
+        nested_used,
         quality.min_angle_deg,
         quality.median_min_angle_deg,
         quality.mean_quality,
+        quality.obtuse_count,
+        quality.rx0,
+        quality.cfl_dt,
         written.join(", ")
     ))
 }

@@ -3,7 +3,7 @@ message: "If you use oceanmesh-rs in academic work, please cite the software and
 title: "oceanmesh-rs"
 abstract: "Fast, pure-Rust unstructured coastal ocean mesh generation with Python bindings and native ADCIRC/SCHISM/SMS/Gmsh I/O."
 type: software
-version: 0.2.0
+version: 0.3.0
 date-released: 2026-12-27
 license: MIT
 authors:

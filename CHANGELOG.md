@@ -2,6 +2,65 @@
 
 All notable changes to `oceanmesh-rs` are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Multi-resolution nested sizing in `EdgeFx` (`nested=True`, `nested_boxes`,
+  `nested_spacing`): coarse regional background grids are coupled to fine local
+  patches generated around `RefinementZone`s or explicit boxes and synchronized
+  with a pinned gradient limiter so `|∇h| <= grade` holds across patch
+  boundaries. Low-memory telescoping meshes (e.g. a 35 m port basin inside a
+  300 km regional domain) stay well under 1 GB RSS; the single-grid path is
+  unchanged when `grid_spacing` is explicit or no nested patch is needed.
+- Automatic CRS reprojection for `RefinementZone` and `ConstraintLine` /
+  constraint GeoJSON inputs (WGS84 lon/lat arrays, Shapely geometries, or
+  GeoJSON strings with optional `crs="EPSG:4326"`).
+- Named open-boundary segments (`OpenBoundary`, dicts, or `(geometry, label)`
+  tuples) stored on `GeoData` and preserved as `Nodestring.label` across
+  `fort.14`, `.gr3`, Gmsh `.msh`, MIKE 21 `.mesh`, and CF/UGRID 1.0 exports
+  (UGRID writes `mesh2d_nodestring_nodes`, `mesh2d_nodestring_type`, and
+  `mesh2d_nodestring_label`).
+- Nodal raster sampling through `Mesh.sample_raster(...)`, reusing the windowed
+  multi-tile/VRT loader with bilinear sampling and numeric/mean/median/None
+  nodata fallbacks.
+- Finite-volume diagnostics in `Mesh.quality()`: `max_angle_deg` (already
+  present) plus `obtuse_count`, `obtuse_fraction`, `fv_orthogonality_*_deg`
+  (cell-centroid to face-normal deviation), and `fv_circumcenter_offset_*`.
+- Deterministic, constraint-safe `Mesh.optimize_fv(...)` (and
+  `MeshGen(fv_optimize=True)`) with obtuse-angle edge flips and
+  centroid/circumcenter-aware interior smoothing while locking boundary and
+  PSLG constraint edges; `oceanmesh-cli generate` exposes `fv_optimize` and
+  `fv_iterations`.
+- `Mesh.clip(polygon, crs=...)` for valid 2-manifold sub-mesh extraction with
+  rebuilt open/land nodestrings, preserved elevation, constraint tags, and CRS.
+- Self-contained HTML diagnostics through `Mesh.explore(output_html=...)`
+  coloring elements by `min_angle_deg`, `max_angle_deg`, `rx0`, or `cfl_dt`
+  with constraint-edge overlays.
+- Optional progress callback on `MeshGen.generate(progress=...)` emitting
+  `resample`, `poisson`, `relax`, and `finalize` events.
+- CLI `generate` support for `nested`, named open boundaries
+  (`open_boundaries = [{ points = [...], label = "..." }]`), and
+  `fv_optimize`/`fv_iterations`.
+- `examples/merak_port_showcase.py` with a four-panel telescoping visual
+  (`docs/images/merak_port_nested_mesh.png`) combining a regional Sunda Strait
+  forcing box, 35 m Merak Port/Pulau Merak Besar refinement, 140 m
+  Merak–Bakauheni ferry corridor, tagged breakwater constraint, named open
+  boundaries, FV optimization, and `rx0` smoothing; benchmark preset
+  `merak_port` added to `benchmarks/run_topobathy_benchmark.py`.
+
+### Changed
+
+- Sub-grid water components (tiny contour ponds/islets) are dropped during
+  boundary resampling, and CDT construction uses spade's non-panicking
+  `try_bulk_load_cdt` conflict path, improving robustness on complex coastal
+  contours.
+- `Mesh.nodestrings` now carries optional labels; `Nodestring` gains `label`,
+  `Mesh.assign_nodestrings(..., labels=...)` accepts labels, and
+  `Mesh.set_nodestrings` accepts `(tag, nodes, label)` triples.
+- CLI constant-size size-grid fallback now uses `h0` to match Python `EdgeFx`
+  semantics.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -83,6 +142,7 @@ Initial public release.
   reader validation via `xugrid`, `uxarray`, `meshio`, and strict format
   parsers), and cross-platform wheel CI.
 
+[0.3.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.3.0
 [0.2.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.2.0
 [0.1.1]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.0

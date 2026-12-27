@@ -29,7 +29,10 @@ use std::path::Path;
 
 use crate::error::{MeshError, Result};
 use crate::geometry::Point;
-use crate::io::{fmt_f64, parse_f64, parse_i64, read_text, strip_inline_comment, write_text};
+use crate::io::{
+    fmt_f64, label_marker, parse_f64, parse_i64, parse_label_marker, read_text,
+    strip_inline_comment, write_text,
+};
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
 pub const LAND_BOUNDARY_TYPE: u8 = 1;
@@ -90,6 +93,9 @@ pub fn format_mike21(mesh: &Mesh, positive_down: bool) -> Result<String> {
         for &node in &ns.nodes {
             let _ = write!(out, " {}", node + 1);
         }
+        if let Some(label) = &ns.label {
+            let _ = write!(out, " # {}", label_marker(i, label));
+        }
         out.push('\n');
     }
     Ok(out)
@@ -123,8 +129,12 @@ pub fn read(path: &Path) -> Result<Mesh> {
     let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
     let mut raw_elements: Vec<[i64; 3]> = Vec::new();
     let mut raw_boundaries: Vec<(BoundaryTag, Vec<i64>)> = Vec::new();
+    let mut label_map: BTreeMap<usize, String> = BTreeMap::new();
 
     for raw_line in &lines {
+        if let Some((idx, label)) = parse_label_marker(raw_line) {
+            label_map.insert(idx, label);
+        }
         let line = strip_inline_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -249,12 +259,16 @@ pub fn read(path: &Path) -> Result<Mesh> {
         elements.push([map_node(tri[0])?, map_node(tri[1])?, map_node(tri[2])?]);
     }
     let mut nodestrings = Vec::with_capacity(raw_boundaries.len());
-    for (tag, ids) in raw_boundaries {
+    for (bi, (tag, ids)) in raw_boundaries.into_iter().enumerate() {
         let mut ns = Vec::with_capacity(ids.len());
         for id in ids {
             ns.push(map_node(id)?);
         }
-        nodestrings.push(Nodestring { tag, nodes: ns });
+        nodestrings.push(Nodestring {
+            tag,
+            nodes: ns,
+            label: label_map.get(&bi).cloned(),
+        });
     }
     let mut mesh = Mesh::new("MIKE 21 mesh", nodes, z, elements).map_err(MeshError::Parse)?;
     mesh.nodestrings = nodestrings;
@@ -278,10 +292,12 @@ mod tests {
             Nodestring {
                 tag: BoundaryTag::Open,
                 nodes: vec![0, 1],
+                label: None,
             },
             Nodestring {
                 tag: BoundaryTag::Land,
                 nodes: vec![1, 2, 3],
+                label: None,
             },
         ];
         mesh

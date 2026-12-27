@@ -20,18 +20,19 @@ pub use geometry::{
     dpoly, dpoly_indexed, inpoly, inpoly_indexed, point_in_ring, DomainIndex, MultiPolygon, Point,
     PointLocation, Polygon,
 };
-pub use gradient::{limgrad_graph, limgrad_grid, limgrad_grid_field};
+pub use gradient::{limgrad_graph, limgrad_grid, limgrad_grid_field, limgrad_grid_pinned};
 pub use io::{read_mesh, write_mesh, MeshFormat};
 pub use mesh::{
-    BathymetrySmoothingReport, BoundaryTag, CleanupParams, CleanupReport, ConstraintGroup, Mesh,
-    Nodestring, QualityReport, ValidationReport,
+    BathymetrySmoothingReport, BoundaryTag, CleanupParams, CleanupReport, ConstraintGroup,
+    FvOptimizeParams, FvOptimizeReport, Mesh, Nodestring, QualityReport, ValidationReport,
 };
 pub use mesher::{
-    generate_mesh, generate_mesh_with_constraints, ConstraintPolyline, MeshGen, MeshGenParams,
+    generate_mesh, generate_mesh_with_constraints, generate_mesh_with_constraints_progress,
+    ConstraintPolyline, MeshGen, MeshGenParams, MeshProgress,
 };
 pub use sizing::{
     channel_size, combine_min, feature_size, refinement_zone_size, shoreline_distance_size,
-    slope_size, wavelength_size, ScaledSize, SizeFn, SizeGrid,
+    slope_size, wavelength_size, NestedSizeGrid, ScaledSize, SizeFn, SizeGrid,
 };
 
 #[cfg(test)]
@@ -253,6 +254,160 @@ mod tests {
                 .any(|l| l.contains(" 1 2 2 1 ") && needles.iter().any(|n| l.contains(n))),
             "open boundary segment {a}-{b} missing WW3 physical tag 2"
         );
+    }
+
+    #[test]
+    fn nodestring_labels_roundtrip_all_formats() {
+        let mut mesh = annulus_mesh();
+        mesh.nodestrings[0].label = Some("south_strait".into());
+        let f14 = io::fort14::format_fort14(&mesh).unwrap();
+        assert!(f14.contains("[nodestring 0 label: south_strait]"));
+        let back = io::fort14::parse(&f14).unwrap();
+        assert_eq!(mesh.nodestrings[0].label, back.nodestrings[0].label);
+        let g3 = io::gr3::format_gr3(&mesh).unwrap();
+        let back = io::gr3::parse(&g3).unwrap();
+        assert_eq!(mesh.nodestrings[0].label, back.nodestrings[0].label);
+        let msh = io::gmsh::format_msh(&mesh).unwrap();
+        assert!(msh.contains("$Comments"));
+        let back = io::gmsh::parse(&msh).unwrap();
+        let labeled: Vec<_> = back
+            .nodestrings
+            .iter()
+            .filter_map(|ns| ns.label.clone())
+            .collect();
+        assert_eq!(labeled, vec!["south_strait".to_string()]);
+        let dir = temp_dir("labels_mike");
+        let path = dir.join("labels.mesh");
+        io::mike21::write(&path, &mesh).unwrap();
+        let back = io::mike21::read(&path).unwrap();
+        assert_eq!(mesh.nodestrings[0].label, back.nodestrings[0].label);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_to_domain_preserves_labels_constraints_and_invariants() {
+        let domain = MultiPolygon::new(vec![Polygon::new(square(0.0, 0.0, 10_000.0), vec![])]);
+        let open = vec![vec![Point::new(0.0, 0.0), Point::new(10_000.0, 0.0)]];
+        let constraint = ConstraintPolyline::new(
+            vec![Point::new(1_500.0, 6_000.0), Point::new(4_500.0, 6_000.0)],
+            "breakwater",
+        );
+        let params = MeshGenParams {
+            max_iter: 10,
+            seed: 11,
+            open_boundary_labels: vec![Some("south_inlet".into())],
+            ..MeshGenParams::default()
+        };
+        let size = |_p: Point| 700.0;
+        let mesh = generate_mesh_with_constraints(
+            &domain,
+            &open,
+            std::slice::from_ref(&constraint),
+            &size,
+            &params,
+        )
+        .unwrap();
+        let clip_domain = MultiPolygon::new(vec![Polygon::new(
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(5_000.0, 0.0),
+                Point::new(5_000.0, 10_000.0),
+                Point::new(0.0, 10_000.0),
+            ],
+            vec![],
+        )]);
+        let clipped = mesh.clip_to_domain(&clip_domain).unwrap();
+        assert!(
+            clipped.validate().is_valid(),
+            "{:?}",
+            clipped.validate().errors
+        );
+        assert!(clipped.signed_areas().iter().all(|&a| a > 0.0));
+        assert!(clipped.nodes.len() < mesh.nodes.len());
+        assert!(clipped
+            .nodestrings
+            .iter()
+            .any(|ns| ns.tag == BoundaryTag::Open && ns.label.as_deref() == Some("south_inlet")));
+        assert!(
+            clipped
+                .constraint_groups
+                .iter()
+                .any(|g| g.tag == "breakwater" && g.nodes.len() >= 2),
+            "orig={:?} clipped={:?} nodes={} elems={}",
+            mesh.constraint_groups,
+            clipped.constraint_groups,
+            mesh.nodes.len(),
+            mesh.elements.len()
+        );
+        for (node, &zv) in clipped.nodes.iter().zip(&clipped.z) {
+            let idx = mesh
+                .nodes
+                .iter()
+                .position(|p| p.x == node.x && p.y == node.y)
+                .expect("clipped node must be an original node");
+            assert_eq!(zv, mesh.z[idx]);
+        }
+    }
+
+    #[test]
+    fn optimize_fv_flips_obtuse_diagonal_and_is_deterministic() {
+        let nodes = vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(8.6, 2.95),
+            Point::new(4.0, 1.71),
+        ];
+        let mut mesh = Mesh::new("quad", nodes, vec![-5.0; 4], vec![[0, 1, 2], [0, 2, 3]]).unwrap();
+        mesh.orient_ccw();
+        let before = mesh.quality(None);
+        let report = mesh.optimize_fv(&FvOptimizeParams {
+            max_iter: 4,
+            smoothing: 0.0,
+            ..FvOptimizeParams::default()
+        });
+        let after = mesh.quality(None);
+        assert!(report.flips >= 1, "report={report:?}");
+        assert!(after.max_angle_deg < before.max_angle_deg - 1.0);
+        assert!(mesh.validate().is_valid(), "{:?}", mesh.validate().errors);
+        assert!(mesh.signed_areas().iter().all(|&a| a > 0.0));
+
+        let mut again = Mesh::new(
+            "quad",
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(10.0, 0.0),
+                Point::new(8.6, 2.95),
+                Point::new(4.0, 1.71),
+            ],
+            vec![-5.0; 4],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        again.orient_ccw();
+        again.optimize_fv(&FvOptimizeParams {
+            max_iter: 4,
+            smoothing: 0.0,
+            ..FvOptimizeParams::default()
+        });
+        assert_eq!(mesh.nodes, again.nodes);
+        assert_eq!(mesh.elements, again.elements);
+    }
+
+    #[test]
+    fn quality_reports_fv_metrics_and_obtuse_fraction() {
+        let nodes = vec![
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 0.0),
+            Point::new(5.0, 1.0),
+        ];
+        let mesh = Mesh::new("flat", nodes, vec![-1.0; 3], vec![[0, 1, 2]]).unwrap();
+        let q = mesh.quality(None);
+        assert_eq!(q.obtuse_count, 1);
+        assert!((q.obtuse_fraction - 1.0).abs() < 1e-12);
+        assert!(q.max_angle_deg > 150.0);
+        assert!(q.fv_circumcenter_offset_mean.is_finite());
+        assert!(q.fv_circumcenter_offset_mean > 0.0);
+        assert!(q.fv_orthogonality_mean_deg.is_finite());
     }
 
     #[test]

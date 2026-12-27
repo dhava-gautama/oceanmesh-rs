@@ -210,6 +210,62 @@ print(edgefx.scale_factor(np.array([0.0, 0.0])))  # 1.0 for planar domains
 
 *v0.2.0 showcase (`examples/refinement_constraints_showcase.py`): Sunda/Banten fixture mesh with a 350 m port refinement polygon, a 200 m channel corridor, and a tagged breakwater constraint (red), plus the wide-domain stereographic scale-factor check where center and outer-corner geodesic edge lengths match `h0 = 40 km`.*
 
+### Nested multi-resolution sizing, FV diagnostics, and Merak Port showcase (v0.3.0)
+
+`EdgeFx` telescopes a fine local patch grid around each refinement zone inside the coarse regional sizing grid. Nested mode is enabled automatically when `grid_spacing` is omitted and a refinement `h_target` is smaller than `h0`, or explicitly with `nested=True` / `nested_boxes=[...]`. Patches are generated at their local spacing, then synchronized with a pinned gradient limiter so `|∇h| <= grade` holds continuously across patch boundaries; the existing single-grid path is unchanged when `grid_spacing` is explicit or no nested patch is needed.
+
+```python
+import numpy as np
+from oceanmesh_rs import EdgeFx, GeoData, MeshGen, RefinementZone
+from oceanmesh_rs.geodata import ConstraintLine, OpenBoundary
+
+geodata = GeoData.from_files(
+    (105.55, -6.25, 106.15, -5.75),
+    topo_path="data/demnas",
+    bathy_path="data/batnas.tif",
+    contour_level=0.0,
+    open_boundaries=[
+        OpenBoundary([[105.55, -6.25], [106.15, -6.25]], label="south_sunda_strait"),
+        OpenBoundary([[105.55, -5.75], [106.15, -5.75]], label="north_java_sea"),
+    ],
+    constraints=[
+        ConstraintLine([[105.983, -5.947], [105.991, -5.948], [105.999, -5.947]],
+                       tag="merak_breakwater")
+    ],
+)
+port_polygon = np.array([[105.974, -5.950], [106.008, -5.950],
+                         [106.008, -5.920], [105.974, -5.920]])
+ferry_line = np.array([[105.998, -5.938], [105.905, -5.915],
+                       [105.805, -5.882], [105.758, -5.868]])
+edgefx = EdgeFx(
+    geodata, h0=900.0, max_el=2800.0, wl=60.0, dis=0.12, grade=0.2, nested=True,
+    refinements=[
+        RefinementZone(port_polygon, 35.0, 500.0, kind="polygon",
+                       crs="EPSG:4326", tag="merak_port"),
+        RefinementZone(ferry_line, 140.0, 400.0, kind="polyline",
+                       crs="EPSG:4326", tag="merak_bakauheni_ferry_corridor"),
+    ],
+)
+mesh = MeshGen(geodata, edgefx, max_iter=18, seed=42).generate(progress=print)
+fv = mesh.optimize_fv(max_iter=6)          # obtuse flips + CVT smoothing, constraints locked
+mesh.sample_bathymetry(geodata)
+mesh.smooth_bathymetry(max_rx0=0.25, max_iter=400)
+print(mesh.quality())                      # obtuse_fraction, fv_orthogonality_*, rx0, cfl_dt
+
+subset = mesh.clip(port_polygon, crs="EPSG:4326")  # valid 2-manifold sub-mesh
+mesh.explore("merak_port_explore.html")           # self-contained HTML diagnostics
+```
+
+- **Auto-CRS inputs:** `RefinementZone` and `ConstraintLine` accept WGS84 lon/lat NumPy arrays, Shapely geometries, GeoJSON, or dicts with an optional `crs="EPSG:4326"`; there is no manual reprojection step.
+- **Named open boundaries:** `OpenBoundary` / dict / `(geometry, label)` entries tag distinct open-boundary sections (`south_sunda_strait`, `north_java_sea`, ...). Labels are stored on `Nodestring.label` and preserved through `fort.14`, `.gr3`, Gmsh `.msh`, MIKE 21 `.mesh`, and CF/UGRID NetCDF (`mesh2d_nodestring_nodes`, `mesh2d_nodestring_type`, `mesh2d_nodestring_label`).
+- **Nodal raster sampling:** `mesh.sample_raster(tiles_or_vrt, fill="mean")` reuses the windowed multi-tile loader to interpolate Manning's `n`, roughness, or land-cover rasters onto mesh nodes with numeric/mean/median/`None` nodata fallbacks.
+- **Finite-volume diagnostics and cleanup:** `mesh.quality()` reports `max_angle_deg`, `obtuse_count`, `obtuse_fraction`, cell-centroid orthogonality deviation (`fv_orthogonality_mean_deg` / `fv_orthogonality_max_deg`), and dimensionless circumcenter-to-centroid offsets. `mesh.optimize_fv(...)` (or `MeshGen(fv_optimize=True)`) deterministically flips obtuse edges and smooths free interior nodes while locking boundary and PSLG constraint edges.
+- **Sub-mesh clipping and interactive diagnostics:** `mesh.clip(polygon, crs=...)` returns a valid 2-manifold sub-mesh with rebuilt open/land nodestrings, preserved elevation/constraint tags/CRS; `mesh.explore(...)` writes a self-contained HTML viewer colored by min/max angle, `rx0`, or `cfl_dt` with constraint overlays; `MeshGen.generate(progress=callback)` reports `resample`, `poisson`, `relax`, and `finalize` events.
+
+![Merak Port nested Sunda Strait mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/merak_port_nested_mesh.png)
+
+*Merak Port nested Sunda Strait showcase (`examples/merak_port_showcase.py`): (a) regional forcing mesh with named open boundaries, (b) telescoping local edge lengths (35 m port → 140 m ferry corridor → km offshore), (c) Merak Port basin, Pulau Merak Besar channel, and breakwater constraint, (d) Merak–Bakauheni ferry corridor — 5,487 nodes, 10,205 elements, minimum angle 14.94°, median 49.16°, `rx0 = 0.25`, `CFL dt = 1.43 s`, 251.0 MB peak RSS.*
+
 ### Public data and showcase examples
 
 Never commit raw bathymetry/coastline datasets; fetch them reproducibly on your machine:
@@ -227,6 +283,9 @@ python examples/merak_anyer_demnas.py --demnas-dir /path/to/DEMNAS --batnas-dir 
 
 # v0.2.0 refinement zones + breakwater constraint + wide-domain scale check:
 python examples/refinement_constraints_showcase.py
+
+# v0.3.0 nested Merak Port + ferry corridor + breakwater constraint + FV optimization:
+python examples/merak_port_showcase.py --demnas-dir /path/to/DEMNAS --batnas-dir /path/to/BATNAS
 ```
 
 The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWatch ERDDAP, local/remote SRTM15+ NetCDF, BATNAS GeoTIFF (clipped and vertically standardized), and OSM coastline ways via Overpass. Processed outputs are standardized to land GeoJSON plus north-up float32 bed-elevation GeoTIFF (metres, positive up). The Merak–Anyer DEMNAS example reads local DEMNAS tiles (or a VRT/glob) from `--demnas-dir`/`DEMNAS_DIR` and BATNAS from `--batnas-dir`/`BATNAS_DIR`. The repository commits only the small `sunda_banten` fixture (`tests/fixtures/`, ~50 KB), the fetch script, and showcase figures.
@@ -242,7 +301,7 @@ oceanmesh validate out/mesh.gr3
 oceanmesh convert out/mesh.fort.14 out/mesh.2dm
 ```
 
-`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, `[[refinements]]` zones, `[[constraints]]` breaklines, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
+`generate` reads TOML or JSON configs (polygons, holes, labeled open boundaries, sizing options, `[[refinements]]` zones, `[[constraints]]` breaklines, `nested` multi-resolution patches, `fv_optimize`/`fv_iterations`, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). Named open boundaries use table entries such as `open_boundaries = [{ points = [[0.0, 0.0], [10000.0, 0.0]], label = "south_inlet" }]`. See [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
 
 ## Sunda Strait / Banten benchmarks
 
@@ -257,10 +316,11 @@ Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land po
 | Sunda Strait | medium | 800 | GEBCO_2020 + GSHHG | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
 | Sunda Strait | high | 350 | GEBCO_2020 + GSHHG | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
 | Merak–Anyer | high | 60 | DEMNAS + BATNAS | 16,870 | 31,053 | 1.652 | 18,797 | 161.7 | 23.69 | 49.45 | 0.949 | yes |
+| Merak Port (nested) | high | 900 (35/140 nested) | DEMNAS + BATNAS | 5,487 | 10,205 | 1.093 | 9,338 | 251.0 | 14.94 | 49.16 | 0.941 | yes |
 
-The Merak–Anyer DEMNAS + BATNAS topobathy preset windows 49 DEMNAS tiles and 4 BATNAS sources to a 0.00035° grid on the 0 m contour (`h0 = 60 m` → `max_el = 3000 m`), taking 0.18 s to smooth to `rx0 = 0.25` with `CFL dt = 1.13 s`. Full record in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
+The Merak–Anyer DEMNAS + BATNAS topobathy preset windows 49 DEMNAS tiles and 4 BATNAS sources to a 0.00035° grid on the 0 m contour (`h0 = 60 m` → `max_el = 3000 m`), taking 0.18 s to smooth to `rx0 = 0.25` with `CFL dt = 1.13 s`. The nested Merak Port preset couples 35 m port and 140 m ferry-corridor patches to a regional 900 m → 2800 m field with four named open boundaries, a breakwater constraint, and finite-volume optimization; its peak RSS stays at 251.0 MB while including the 0.50 s nested size-grid build and 1.09 s mesh generation. Full records in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
 
-Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
+All GEBCO/GSHHG Sunda Strait and Banten presets and the Merak–Anyer topobathy preset keep minimum angle above 20° with 100% positive areas and valid 2-manifold topology; the nested Merak Port showcase preserves the same invariants at 14.94° minimum angle (median 49.16°) over the high-resolution DEMNAS contour and breakwater constraint. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
 
 ![Benchmark runtime, throughput, and quality](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/benchmark_plot.png)
 
@@ -291,6 +351,7 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
 - Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries.
 - Localized refinement zones (polygon/polyline `h_target` and transition buffers with global gradient limits), hard constraint preservation through relaxation/cleanup with tagged groups, and wide-domain true geodesic edge-length accuracy under stereographic scale correction (`tests/test_v02_features.py`, Rust `proptest`/unit tests, and CLI `generate` integration tests).
+- Nested multi-resolution sizing with cross-patch `|∇h| <= grade` checks and fixed-seed determinism, auto-CRS `RefinementZone`/`ConstraintLine` inputs, named open-boundary label round-trips across `fort.14`/`.gr3`/`.msh`/MIKE 21/UGRID, multi-tile `sample_raster` nodata fallbacks, FV diagnostics and constraint-safe `optimize_fv`, planar/geographic `clip`, self-contained `explore` HTML, and progress callbacks (`tests/test_v03_features.py`, Rust unit/`proptest`, and CLI v0.3 integration test).
 - CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).
 
 Run locally:
@@ -313,8 +374,8 @@ mypy python/oceanmesh_rs
 | `crates/oceanmesh-py` | `PyO3`/NumPy bindings (`oceanmesh_rs._core`) |
 | `crates/oceanmesh-cli` | `oceanmesh` CLI (`generate`, `info`, `validate`, `convert`) |
 | `python/oceanmesh_rs` | `GeoData`, `EdgeFx`, `MeshGen`, `Mesh`, plotting, exports |
-| `examples/` | Data fetch helper + Sunda Strait, Banten, Merak–Anyer DEMNAS/BATNAS, Colab quickstart notebook, and v0.2.0 refinement/constraint showcase |
-| `benchmarks/` | Sunda/Banten + DEMNAS topobathy benchmark runners, recorded JSON/Markdown, comparison notes, plot |
+| `examples/` | Data fetch helper + Sunda Strait, Banten, Merak–Anyer DEMNAS/BATNAS, Colab quickstart notebook, refinement/constraint showcase, and nested Merak Port showcase |
+| `benchmarks/` | Sunda/Banten + DEMNAS topobathy/nested Merak Port benchmark runners, recorded JSON/Markdown, comparison notes, plot |
 | `docs/API.md` | API reference and CLI config schema |
 | `tests/` | Python tests, property tests, third-party reader validation, small real fixture |
 | `.github/workflows/` | CI, cross-platform wheels, tagged releases |

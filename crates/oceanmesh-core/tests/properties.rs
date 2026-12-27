@@ -9,7 +9,9 @@ use oceanmesh_core::io::{fort14, gr3, twodm};
 use oceanmesh_core::mesher::{
     generate_mesh, generate_mesh_with_constraints, ConstraintPolyline, MeshGenParams,
 };
-use oceanmesh_core::sizing::{refinement_zone_size, shoreline_distance_size, SizeGrid};
+use oceanmesh_core::sizing::{
+    refinement_zone_size, shoreline_distance_size, NestedSizeGrid, SizeFn, SizeGrid,
+};
 use oceanmesh_core::Mesh;
 use proptest::prelude::*;
 
@@ -345,5 +347,63 @@ proptest! {
         prop_assert_eq!(&mesh.nodes, &again.nodes);
         prop_assert_eq!(&mesh.elements, &again.elements);
         prop_assert_eq!(&mesh.constraint_groups, &again.constraint_groups);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    #[test]
+    fn nested_size_grid_gradient_across_patch_boundary_and_determinism(
+        target_h in 100.0f64..250.0,
+        grade in 0.12f64..0.4,
+    ) {
+        let mut base = SizeGrid::from_bounds(0.0, 0.0, 10_000.0, 10_000.0, 500.0).unwrap();
+        base.sanitize(400.0);
+        let mut patch = SizeGrid::from_bounds(1_000.0, 1_000.0, 9_000.0, 9_000.0, target_h).unwrap();
+        let nx = patch.x.len();
+        patch.values = vec![400.0; patch.x.len() * patch.y.len()];
+        for (iy, &y) in patch.y.iter().enumerate() {
+            for (ix, &x) in patch.x.iter().enumerate() {
+                if (4_000.0..=6_000.0).contains(&x) && (4_000.0..=6_000.0).contains(&y) {
+                    patch.values[iy * nx + ix] = target_h;
+                }
+            }
+        }
+        let mut nested = NestedSizeGrid::new(base.clone(), vec![patch.clone()]).unwrap();
+        nested.synchronize_gradient(grade, 5_000_000).unwrap();
+        let mut again = NestedSizeGrid::new(base, vec![patch]).unwrap();
+        again.synchronize_gradient(grade, 5_000_000).unwrap();
+
+        let lines: [((f64, f64), (f64, f64)); 4] = [
+            ((200.0, 5_000.0), (2_200.0, 5_000.0)),
+            ((7_800.0, 5_000.0), (9_800.0, 5_000.0)),
+            ((5_000.0, 200.0), (5_000.0, 2_200.0)),
+            ((5_000.0, 7_800.0), (5_000.0, 9_800.0)),
+        ];
+        for ((ax, ay), (bx, by)) in lines {
+            let steps = 28usize;
+            for step in 0..steps {
+                let t0 = step as f64 / steps as f64;
+                let t1 = (step + 1) as f64 / steps as f64;
+                let p0 = Point::new(ax + (bx - ax) * t0, ay + (by - ay) * t0);
+                let p1 = Point::new(ax + (bx - ax) * t1, ay + (by - ay) * t1);
+                let h0 = nested.size_at(p0);
+                let h1 = nested.size_at(p1);
+                let dist = p0.distance(p1);
+                prop_assert!(
+                    (h0 - h1).abs() <= grade * dist + 1e-6 * h0.max(h1).max(1.0),
+                    "gradient violation {h0} -> {h1} over {dist}"
+                );
+            }
+        }
+        for p in [
+            Point::new(1_000.0, 5_000.0),
+            Point::new(5_000.0, 5_000.0),
+            Point::new(9_000.0, 5_000.0),
+            Point::new(500.0, 5_000.0),
+        ] {
+            prop_assert!((nested.size_at(p) - again.size_at(p)).abs() <= 1e-12);
+        }
     }
 }

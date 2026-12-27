@@ -32,6 +32,16 @@ class ConstraintLine:
 
     points: np.ndarray
     tag: str = "constraint"
+    crs: Any | None = None
+
+
+@dataclass(frozen=True)
+class OpenBoundary:
+    """An open-boundary polyline with an optional segment label."""
+
+    geometry: Any
+    label: str | None = None
+    crs: Any | None = None
 
 
 def _as_constraint_line(coords: Any) -> np.ndarray:
@@ -93,20 +103,21 @@ def _geojson_constraint_lines(obj: Any) -> list[np.ndarray]:
     return [_as_constraint_line(obj)]
 
 
-def _normalize_constraint_item(item: Any) -> list[tuple[np.ndarray, str]]:
+def _normalize_constraint_item(item: Any) -> list[tuple[np.ndarray, str, Any]]:
     if isinstance(item, ConstraintLine):
-        return [(_as_constraint_line(item.points), str(item.tag))]
+        return [(_as_constraint_line(item.points), str(item.tag), item.crs)]
     if isinstance(item, dict):
+        crs = item.get("crs")
         if "geometry" in item:
             tag = item.get("tag", item.get("group", "constraint"))
-            return [(line, str(tag)) for line in _geojson_constraint_lines(item["geometry"])]
-        return [(line, "constraint") for line in _geojson_constraint_lines(item)]
+            return [(line, str(tag), crs) for line in _geojson_constraint_lines(item["geometry"])]
+        return [(line, "constraint", crs) for line in _geojson_constraint_lines(item)]
     if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], str):
-        return [(line, item[1]) for line in _geojson_constraint_lines(item[0])]
-    return [(line, "constraint") for line in _geojson_constraint_lines(item)]
+        return [(line, item[1], None) for line in _geojson_constraint_lines(item[0])]
+    return [(line, "constraint", None) for line in _geojson_constraint_lines(item)]
 
 
-def _normalize_constraints(constraints: Any | None) -> list[tuple[np.ndarray, str]]:
+def _normalize_constraints(constraints: Any | None) -> list[tuple[np.ndarray, str, Any]]:
     if constraints is None:
         return []
     if (
@@ -132,12 +143,42 @@ def _normalize_constraints(constraints: Any | None) -> list[tuple[np.ndarray, st
         items = [constraints] if all(_is_point(v) for v in constraints) else list(constraints)
     else:
         items = list(constraints)
-    out: list[tuple[np.ndarray, str]] = []
+    out: list[tuple[np.ndarray, str, Any]] = []
     for item in items:
         out.extend(_normalize_constraint_item(item))
     if not out:
         raise ValueError("constraints produced no polyline geometry")
     return out
+
+
+def _is_wgs84_crs(crs: Any) -> bool:
+    if crs is None:
+        return True
+    text = str(crs).strip().upper()
+    return text in {"EPSG:4326", "WGS84", "WGS 84", "CRS84", "OGC:CRS84", "4326"}
+
+
+def _reproject_constraint_line(line: np.ndarray, source_crs: Any, target_crs: Any) -> np.ndarray:
+    if source_crs is None or target_crs is None:
+        raise ValueError("constraint CRS reprojection requires a target projection")
+    if _is_wgs84_crs(source_crs) == _is_wgs84_crs(target_crs) and str(source_crs) == str(
+        target_crs
+    ):
+        return np.ascontiguousarray(line, dtype=np.float64)
+    try:
+        from pyproj import CRS, Transformer
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError(
+            "pyproj is required for constraint CRS reprojection; install oceanmesh-rs[geo]"
+        ) from exc
+    transformer = Transformer.from_crs(
+        CRS.from_user_input(source_crs), CRS.from_user_input(target_crs), always_xy=True
+    )
+    x, y = transformer.transform(line[:, 0], line[:, 1])
+    out = np.column_stack([x, y])
+    if not np.isfinite(out).all():
+        raise ValueError("constraint reprojection produced non-finite coordinates")
+    return np.ascontiguousarray(out, dtype=np.float64)
 
 
 def _as_ring(coords: Any) -> np.ndarray:
@@ -303,6 +344,73 @@ def _sample_bilinear(
     return out
 
 
+def _is_numeric_point(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple, np.ndarray))
+        and len(value) == 2
+        and all(isinstance(v, (int, float, np.number)) and not isinstance(v, bool) for v in value)
+    )
+
+
+def _normalize_open_boundaries(
+    open_boundaries: Any | None,
+) -> list[tuple[np.ndarray, str | None, Any]]:
+    """Normalize open boundaries to ``(polyline, label, crs)`` triples.
+
+    Accepts a list of polylines, :class:`OpenBoundary` objects, GeoJSON
+    Feature/LineString dicts, Shapely geometries, and ``(geometry, label)``
+    tuples.
+    """
+    if open_boundaries is None:
+        return []
+
+    def _needs_single(value: Any) -> bool:
+        if isinstance(value, (OpenBoundary, str, bytes, dict)) or hasattr(value, "geom_type"):
+            return True
+        if isinstance(value, np.ndarray):
+            return value.ndim == 2
+        return bool(isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], str))
+
+    if _needs_single(open_boundaries):
+        items: list[Any] = [open_boundaries]
+    elif isinstance(open_boundaries, (list, tuple)):
+        seq = list(open_boundaries)
+        if not seq:
+            return []
+        items = [seq] if all(_is_numeric_point(v) for v in seq) else seq
+    else:
+        items = list(open_boundaries)
+
+    out: list[tuple[np.ndarray, str | None, Any]] = []
+    for item in items:
+        label: Any = None
+        crs: Any = None
+        if isinstance(item, OpenBoundary):
+            label = item.label
+            crs = item.crs
+            lines = _geojson_constraint_lines(item.geometry)
+        elif isinstance(item, dict):
+            crs = item.get("crs")
+            raw_props = item.get("properties")
+            props: dict[Any, Any] = raw_props if isinstance(raw_props, dict) else {}
+            label = item.get("label", item.get("name", props.get("label", props.get("name"))))
+            geom = item.get("geometry", item)
+            lines = _geojson_constraint_lines(geom)
+        elif (
+            isinstance(item, tuple)
+            and len(item) == 2
+            and (isinstance(item[1], str) or item[1] is None)
+            and not _is_numeric_point(item[0])
+        ):
+            lines = _geojson_constraint_lines(item[0])
+            label = item[1]
+        else:
+            lines = _geojson_constraint_lines(item)
+        for line in lines:
+            out.append((line, None if label is None else str(label), crs))
+    return out
+
+
 class GeoData:
     """Planar water domain plus optional source bathymetry.
 
@@ -326,12 +434,20 @@ class GeoData:
         contour_level: float | None = None,
         raster_resolution_deg: float | None = None,
         constraints_m: list[tuple[np.ndarray, str]] | None = None,
+        open_boundary_labels: list[str | None] | None = None,
     ) -> None:
         if not polygons_m:
             raise ValueError("water domain requires at least one polygon")
         self.polygons_m = polygons_m
         self.open_boundaries_m = [
             np.ascontiguousarray(line, dtype=np.float64) for line in open_boundaries_m
+        ]
+        label_list = list(open_boundary_labels) if open_boundary_labels is not None else []
+        if len(label_list) < len(self.open_boundaries_m):
+            label_list.extend([None] * (len(self.open_boundaries_m) - len(label_list)))
+        self.open_boundary_labels: list[str | None] = [
+            None if label is None else str(label)
+            for label in label_list[: len(self.open_boundaries_m)]
         ]
         self.bbox_m = _bbox_of_specs(polygons_m)
         self.projection = projection
@@ -377,6 +493,14 @@ class GeoData:
     @property
     def open_boundaries_flat(self) -> list[list[float]]:
         return [line.ravel().tolist() for line in self.open_boundaries_m]
+
+    @property
+    def open_boundaries_named(self) -> list[OpenBoundary]:
+        """Copy of open boundaries as :class:`OpenBoundary` items with labels."""
+        return [
+            OpenBoundary(geometry=line.copy(), label=label)
+            for line, label in zip(self.open_boundaries_m, self.open_boundary_labels, strict=True)
+        ]
 
     @property
     def constraints(self) -> list[ConstraintLine]:
@@ -508,10 +632,31 @@ class GeoData:
     ) -> GeoData:
         """Create a planar (metre-coordinate) domain for tests and local studies."""
         specs = _normalize_planar_polygons(polygons)
-        lines = [
-            np.asarray(line, dtype=np.float64).reshape(-1, 2) for line in (open_boundaries or [])
-        ]
-        constraint_lines = _normalize_constraints(constraints)
+        raw_open = _normalize_open_boundaries(open_boundaries)
+        lines: list[np.ndarray] = []
+        open_labels: list[str | None] = []
+        for line, label, line_crs in raw_open:
+            if line_crs is not None:
+                if projection is None:
+                    raise ValueError(
+                        "open boundary with a CRS requires GeoData.from_planar(projection=...)"
+                    )
+                line = _reproject_constraint_line(line, line_crs, projection)
+            lines.append(np.ascontiguousarray(line, dtype=np.float64).reshape(-1, 2))
+            open_labels.append(label)
+        raw_constraints = _normalize_constraints(constraints)
+        constraint_lines: list[tuple[np.ndarray, str]] = []
+        for line, tag, line_crs in raw_constraints:
+            if line_crs is None:
+                constraint_lines.append((line, tag))
+            else:
+                if projection is None:
+                    raise ValueError(
+                        "constraint with a CRS requires GeoData.from_planar(projection=...)"
+                    )
+                constraint_lines.append(
+                    (_reproject_constraint_line(line, line_crs, projection), tag)
+                )
         elev = None if elevation is None else np.asarray(elevation, dtype=np.float64)
         if elev is not None and depth_positive_down:
             elev = -elev
@@ -526,6 +671,7 @@ class GeoData:
             elevation_bounds=bounds,
             elevation_pixel_centers=False,
             constraints_m=constraint_lines,
+            open_boundary_labels=open_labels,
         )
 
     @classmethod
@@ -598,8 +744,11 @@ class GeoData:
         contour_min_area:
             Drop contour polygons smaller than this lon/lat area (degrees²).
         open_boundaries:
-            Optional explicit open-boundary polylines in lon/lat. By default,
-            water-domain segments lying on the bounding-box edges are used.
+            Optional explicit open-boundary polylines with optional labels
+            (``OpenBoundary``, dict with ``geometry``/``label``/``crs``,
+            ``(geometry, label)`` tuples, GeoJSON, Shapely, or coordinate
+            arrays). Coordinates default to WGS84 lon/lat; by default,
+            water-domain segments on the bounding-box edges are used.
         constraints:
             Optional internal hard-constraint polylines in lon/lat (NumPy
             arrays, Shapely LineStrings, GeoJSON, or dicts/ConstraintLine with
@@ -622,6 +771,7 @@ class GeoData:
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("bbox must be (lon_min, lat_min, lon_max, lat_max)")
         constraint_lonlat = _normalize_constraints(constraints)
+        raw_open = _normalize_open_boundaries(open_boundaries)
         bbox_poly = box(lon_min, lat_min, lon_max, lat_max)
         bbox_f = (lon_min, lat_min, lon_max, lat_max)
 
@@ -746,11 +896,46 @@ class GeoData:
         ]
 
         lines_m: list[np.ndarray] = []
+        open_labels_m: list[str | None] = []
+
+        def _append_water_boundary_parts(geom_part: Any, label: str | None) -> int:
+            parts: list[Any] = []
+            if isinstance(geom_part, LineString):
+                parts = [geom_part]
+            elif isinstance(geom_part, MultiLineString):
+                parts = list(geom_part.geoms)
+            elif hasattr(geom_part, "geoms"):
+                parts = [g for g in geom_part.geoms if isinstance(g, LineString)]
+            added = 0
+            for part in parts:
+                coords = np.asarray(part.coords, dtype=np.float64)[:, :2]
+                if len(coords) >= 2:
+                    lines_m.append(transform_ring(coords))
+                    open_labels_m.append(label)
+                    added += 1
+            return added
+
         if open_boundaries is not None:
-            for line in open_boundaries:
+            boundary_geom = water.boundary
+            for line, label, line_crs in raw_open:
                 arr = np.asarray(line, dtype=np.float64).reshape(-1, 2)
-                if len(arr) >= 2:
-                    lines_m.append(transform_ring(arr))
+                if len(arr) < 2:
+                    continue
+                if line_crs is None or _is_wgs84_crs(line_crs):
+                    arr_ll = arr
+                else:
+                    arr_ll = _reproject_constraint_line(arr, line_crs, "EPSG:4326")
+                added = 0
+                try:
+                    inter = boundary_geom.intersection(LineString(arr_ll))
+                    added = _append_water_boundary_parts(inter, label)
+                except Exception:  # pragma: no cover - shapely topology fallback
+                    added = 0
+                if added == 0:
+                    # Keep the explicit line if it does not sit exactly on the
+                    # domain boundary (caller may intersect it another way).
+                    lines_m.append(transform_ring(arr_ll))
+                    open_labels_m.append(label)
         else:
             boundaries = water.boundary
             sides = [
@@ -772,10 +957,15 @@ class GeoData:
                     coords = np.asarray(part.coords, dtype=np.float64)[:, :2]
                     if len(coords) >= 2:
                         lines_m.append(transform_ring(coords))
+                        open_labels_m.append(None)
 
         constraints_m: list[tuple[np.ndarray, str]] = []
-        for line, tag in constraint_lonlat:
-            constraints_m.append((transform_ring(line), tag))
+        for line, tag, line_crs in constraint_lonlat:
+            if line_crs is None or _is_wgs84_crs(line_crs):
+                constraints_m.append((transform_ring(line), tag))
+            else:
+                transformed = _reproject_constraint_line(line, line_crs, proj_crs)
+                constraints_m.append((transformed, tag))
 
         elevation = None if mosaic is None else mosaic.values
         elevation_bounds = None if mosaic is None else mosaic.bounds
@@ -791,4 +981,5 @@ class GeoData:
             contour_level=contour_level,
             raster_resolution_deg=grid_resolution,
             constraints_m=constraints_m,
+            open_boundary_labels=open_labels_m,
         )

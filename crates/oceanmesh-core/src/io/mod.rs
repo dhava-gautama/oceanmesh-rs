@@ -155,6 +155,33 @@ pub(crate) fn elevation_from_depth(d: f64) -> f64 {
     }
 }
 
+/// Format an inline nodestring label marker that survives comments/tokenizers.
+pub(crate) fn label_marker(index: usize, label: &str) -> String {
+    let clean = label.replace(['\n', '\r'], " ");
+    format!("[nodestring {index} label: {clean}]")
+}
+
+/// Parse an inline nodestring label marker produced by [`label_marker`].
+pub(crate) fn parse_label_marker(line: &str) -> Option<(usize, String)> {
+    let start = line.find("[nodestring ")?;
+    let rest = &line[start + "[nodestring ".len()..];
+    let (idx_txt, after) = rest.split_once(" label: ")?;
+    let idx = idx_txt.trim().parse::<usize>().ok()?;
+    let end = after.find(']')?;
+    Some((idx, after[..end].to_string()))
+}
+
+pub(crate) fn attach_nodestring_labels(
+    nodestrings: &mut [Nodestring],
+    labels: &std::collections::BTreeMap<usize, String>,
+) {
+    for (i, ns) in nodestrings.iter_mut().enumerate() {
+        if let Some(label) = labels.get(&i) {
+            ns.label = Some(label.clone());
+        }
+    }
+}
+
 /// Strip a trailing `=`, `!`, or `#` comment from a line.
 pub(crate) fn strip_comment(line: &str) -> &str {
     let end = line.find(['=', '!', '#']).unwrap_or(line.len());
@@ -242,7 +269,11 @@ fn try_modern_nodestrings(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestri
             }
             nodes.push((id - 1) as u32);
         }
-        out.push(Nodestring { tag, nodes });
+        out.push(Nodestring {
+            tag,
+            nodes,
+            label: None,
+        });
         pos += npts_usize;
     }
     if pos == tokens.len() {
@@ -286,6 +317,7 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
         out.push(Nodestring {
             tag: BoundaryTag::Open,
             nodes,
+            label: None,
         });
     }
     let nbou = take(&mut pos)?;
@@ -323,6 +355,7 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
             out.push(Nodestring {
                 tag: BoundaryTag::Land,
                 nodes,
+                label: None,
             });
         }
     }

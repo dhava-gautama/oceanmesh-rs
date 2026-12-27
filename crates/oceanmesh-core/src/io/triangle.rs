@@ -256,10 +256,12 @@ mod tests {
             Nodestring {
                 tag: BoundaryTag::Open,
                 nodes: vec![0, 1],
+                label: None,
             },
             Nodestring {
                 tag: BoundaryTag::Land,
                 nodes: vec![1, 2, 3],
+                label: None,
             },
         ];
         mesh

@@ -7,7 +7,7 @@ use crate::error::{MeshError, Result};
 use crate::geometry::{
     dpoly_indexed, point_segment_distance, DomainIndex, MultiPolygon, Point, Polygon,
 };
-use crate::gradient::{limgrad_grid, limgrad_grid_field};
+use crate::gradient::{limgrad_grid, limgrad_grid_field, limgrad_grid_pinned};
 
 const GRAVITY: f64 = 9.807;
 const M2_PERIOD_SECONDS: f64 = 12.42 * 3600.0;
@@ -322,6 +322,219 @@ impl SizeGrid {
         }
         Ok(())
     }
+}
+
+/// Two-level nested sizing grid: a coarse regional background grid refined by
+/// finer local patch grids covering subregions.
+///
+/// Sampling uses the finest patch whose extent contains the query point, and
+/// falls back to `base` elsewhere. Patches can overlap; ties break
+/// deterministically by vector order. Use [`Self::synchronize_gradient`] to pin
+/// patch perimeters to the surrounding coarser field and enforce the gradient
+/// limit inside each patch so cross-boundary transitions are continuous.
+#[derive(Clone, Debug)]
+pub struct NestedSizeGrid {
+    pub base: SizeGrid,
+    pub patches: Vec<SizeGrid>,
+    order: Vec<usize>,
+    spacings: Vec<f64>,
+}
+
+impl NestedSizeGrid {
+    pub fn new(base: SizeGrid, patches: Vec<SizeGrid>) -> Result<Self> {
+        let mut spacings = Vec::with_capacity(patches.len());
+        for patch in &patches {
+            if patch.x.len() < 2 || patch.y.len() < 2 {
+                return Err(MeshError::InvalidInput(
+                    "nested size patches require at least 2x2 nodes".into(),
+                ));
+            }
+            spacings.push(grid_min_spacing(patch));
+        }
+        let mut order: Vec<usize> = (0..patches.len()).collect();
+        order.sort_by(|&a, &b| {
+            spacings[a]
+                .partial_cmp(&spacings[b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        Ok(Self {
+            base,
+            patches,
+            order,
+            spacings,
+        })
+    }
+
+    pub fn n_patches(&self) -> usize {
+        self.patches.len()
+    }
+
+    pub fn patch_bounds(&self) -> Vec<(f64, f64, f64, f64, f64)> {
+        self.patches
+            .iter()
+            .zip(&self.spacings)
+            .map(|(p, &s)| {
+                (
+                    *p.x.first().unwrap(),
+                    *p.y.first().unwrap(),
+                    *p.x.last().unwrap(),
+                    *p.y.last().unwrap(),
+                    s,
+                )
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn sample_subset(&self, indices: &[usize], p: Point) -> f64 {
+        let mut best: Option<(f64, usize)> = None;
+        for &i in indices {
+            if grid_contains(&self.patches[i], p) {
+                let key = (self.spacings[i], i);
+                if best.is_none_or(|b| key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            return self.patches[i].interpolate(p);
+        }
+        self.base.interpolate(p)
+    }
+
+    pub fn interpolate(&self, p: Point) -> f64 {
+        let mut best: Option<(f64, usize)> = None;
+        for &i in &self.order {
+            if grid_contains(&self.patches[i], p) {
+                let key = (self.spacings[i], i);
+                if best.is_none_or(|b| key < b) {
+                    best = Some(key);
+                }
+            }
+        }
+        if let Some((_, i)) = best {
+            return self.patches[i].interpolate(p);
+        }
+        self.base.interpolate(p)
+    }
+
+    /// Combine nested grid extents for summary statistics.
+    pub fn stats(&self) -> (f64, f64, f64) {
+        let (mut min, mut max, mut sum, mut count) =
+            (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize);
+        for value in self
+            .base
+            .values
+            .iter()
+            .chain(self.patches.iter().flat_map(|p| p.values.iter()))
+        {
+            if value.is_finite() {
+                min = min.min(*value);
+                max = max.max(*value);
+                sum += *value;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            (f64::NAN, f64::NAN, f64::NAN)
+        } else {
+            (min, max, sum / count as f64)
+        }
+    }
+
+    /// Pin every patch perimeter to the coarser background/composite field and
+    /// gradient-limit each patch interior (`|∇h| <= grade`).
+    ///
+    /// Patches are processed from coarsest to finest spacing so that finer
+    /// patch boundaries match the already-synchronized coarser field.
+    pub fn synchronize_gradient(&mut self, grade: f64, max_iter: usize) -> Result<usize> {
+        if grade < 0.0 || !grade.is_finite() {
+            return Err(MeshError::InvalidInput(
+                "gradient grade must be finite and non-negative".into(),
+            ));
+        }
+        let mut total = self.base.limit_gradient(grade, max_iter)?;
+        let mut coarse_order: Vec<usize> = (0..self.patches.len()).collect();
+        coarse_order.sort_by(|&a, &b| {
+            self.spacings[b]
+                .partial_cmp(&self.spacings[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let base_min_x = *self.base.x.first().unwrap();
+        let base_max_x = *self.base.x.last().unwrap();
+        let base_min_y = *self.base.y.first().unwrap();
+        let base_max_y = *self.base.y.last().unwrap();
+        let eps_x = 1e-9 * (base_max_x - base_min_x).max(1.0);
+        let eps_y = 1e-9 * (base_max_y - base_min_y).max(1.0);
+        let mut synced: Vec<usize> = Vec::with_capacity(self.patches.len());
+        for pi in coarse_order {
+            let x = self.patches[pi].x.clone();
+            let y = self.patches[pi].y.clone();
+            let nx = x.len();
+            let ny = y.len();
+            let mut pinned = vec![false; nx * ny];
+            let mut boundary = Vec::with_capacity(2 * nx + 2 * ny);
+            for (iy, &y_val) in y.iter().enumerate() {
+                for (ix, &x_val) in x.iter().enumerate() {
+                    if ix == 0 || ix == nx - 1 || iy == 0 || iy == ny - 1 {
+                        let idx = iy * nx + ix;
+                        let on_outer = (x_val - base_min_x).abs() <= eps_x
+                            || (x_val - base_max_x).abs() <= eps_x
+                            || (y_val - base_min_y).abs() <= eps_y
+                            || (y_val - base_max_y).abs() <= eps_y;
+                        // Domain-boundary patch edges are not pinned: the
+                        // fine patch may need to lower those values further
+                        // to stay Lipschitz-feasible near a fine zone.
+                        if !on_outer {
+                            pinned[idx] = true;
+                        }
+                        boundary.push((idx, self.sample_subset(&synced, Point::new(x_val, y_val))));
+                    }
+                }
+            }
+            for (idx, value) in boundary {
+                self.patches[pi].values[idx] = value;
+            }
+            total += limgrad_grid_pinned(
+                &x,
+                &y,
+                &mut self.patches[pi].values,
+                grade,
+                max_iter,
+                &pinned,
+            )?;
+            synced.push(pi);
+        }
+        Ok(total)
+    }
+}
+
+impl SizeFn for NestedSizeGrid {
+    fn size_at(&self, p: Point) -> f64 {
+        self.interpolate(p)
+    }
+}
+
+fn grid_min_spacing(grid: &SizeGrid) -> f64 {
+    let mut min_step = f64::INFINITY;
+    for w in grid.x.windows(2) {
+        min_step = min_step.min(w[1] - w[0]);
+    }
+    for w in grid.y.windows(2) {
+        min_step = min_step.min(w[1] - w[0]);
+    }
+    min_step
+}
+
+fn grid_contains(grid: &SizeGrid, p: Point) -> bool {
+    let (Some(&x0), Some(&x1), Some(&y0), Some(&y1)) =
+        (grid.x.first(), grid.x.last(), grid.y.first(), grid.y.last())
+    else {
+        return false;
+    };
+    p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1
 }
 
 fn locate_axis(axis: &[f64], v: f64) -> (usize, usize, f64) {
@@ -1085,6 +1298,38 @@ mod tests {
             scale: &ones,
         };
         assert!((unscaled.size_at(Point::new(250.0, 250.0)) - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn nested_grid_synchronizes_patch_boundaries_and_samples_finest_patch() {
+        let base = SizeGrid::from_bounds(0.0, 0.0, 14_000.0, 14_000.0, 1_000.0)
+            .unwrap()
+            .constant_like(1_000.0);
+        let mut patch = SizeGrid::from_bounds(1_000.0, 1_000.0, 13_000.0, 13_000.0, 100.0).unwrap();
+        let px = patch.x.clone();
+        let py = patch.y.clone();
+        let pnx = patch.nx();
+        for (iy, &y_val) in py.iter().enumerate() {
+            for (ix, &x_val) in px.iter().enumerate() {
+                let d = (x_val - 7_000.0).abs().max((y_val - 7_000.0).abs());
+                patch.values[iy * pnx + ix] = if d <= 500.0 { 200.0 } else { 1_000.0 };
+            }
+        }
+        let mut nested = NestedSizeGrid::new(base, vec![patch]).unwrap();
+        let iters = nested.synchronize_gradient(0.2, 1_000_000).unwrap();
+        assert!(iters > 0);
+        assert!((nested.interpolate(Point::new(7_000.0, 7_000.0)) - 200.0).abs() < 1e-6);
+        assert!((nested.interpolate(Point::new(300.0, 300.0)) - 1_000.0).abs() < 1e-6);
+        assert!((nested.interpolate(Point::new(1_000.0, 7_000.0)) - 1_000.0).abs() < 1e-6);
+        let bounds = nested.patch_bounds();
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].4, 100.0);
+        // Sample gradient across the patch boundary must respect the grade.
+        for y in (1_000..=13_000).step_by(100) {
+            let inside = nested.interpolate(Point::new(1_001.0, y as f64));
+            let outside = nested.interpolate(Point::new(999.0, y as f64));
+            assert!((inside - outside).abs() <= 0.2 * 2.0 + 1e-8);
+        }
     }
 
     #[test]

@@ -7,8 +7,9 @@ use std::path::Path;
 use crate::error::{MeshError, Result};
 use crate::geometry::Point;
 use crate::io::{
-    depth_from_elevation, elevation_from_depth, fmt_f64, next_nonempty, parse_boundary_tokens,
-    parse_f64, parse_i64, parse_tokens, read_text, strip_comment, write_text,
+    attach_nodestring_labels, depth_from_elevation, elevation_from_depth, fmt_f64, label_marker,
+    next_nonempty, parse_boundary_tokens, parse_f64, parse_i64, parse_label_marker, parse_tokens,
+    read_text, strip_comment, write_text,
 };
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
@@ -98,7 +99,11 @@ pub fn parse(text: &str) -> Result<Mesh> {
     }
 
     let mut boundary_tokens: Vec<i64> = Vec::new();
+    let mut labels = BTreeMap::new();
     for line in &lines[cursor..] {
+        if let Some((idx, label)) = parse_label_marker(line) {
+            labels.insert(idx, label);
+        }
         let cleaned = strip_comment(line);
         if cleaned.is_empty() {
             continue;
@@ -107,7 +112,8 @@ pub fn parse(text: &str) -> Result<Mesh> {
             boundary_tokens.push(parse_i64(tok, "fort.14 boundary section")?);
         }
     }
-    let nodestrings = parse_boundary_tokens(&boundary_tokens, np)?;
+    let mut nodestrings = parse_boundary_tokens(&boundary_tokens, np)?;
+    attach_nodestring_labels(&mut nodestrings, &labels);
     let mut mesh = Mesh::new(title, nodes, z, elements).map_err(MeshError::Parse)?;
     mesh.nodestrings = nodestrings;
     Ok(mesh)
@@ -163,13 +169,25 @@ pub fn format_fort14(mesh: &Mesh) -> Result<String> {
 
     let _ = writeln!(out, "{} = Number of open boundaries", open.len());
     let _ = writeln!(out, "{} = Total number of open boundary nodes", open_total);
+    let mut ns_index = 0usize;
     for (i, ns) in open.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "{} = Number of nodes for open boundary {}",
-            ns.nodes.len(),
-            i + 1
-        );
+        if let Some(label) = &ns.label {
+            let _ = writeln!(
+                out,
+                "{} = Number of nodes for open boundary {} {}",
+                ns.nodes.len(),
+                i + 1,
+                label_marker(ns_index, label)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} = Number of nodes for open boundary {}",
+                ns.nodes.len(),
+                i + 1
+            );
+        }
+        ns_index += 1;
         for &node in &ns.nodes {
             let _ = writeln!(out, "{}", node + 1);
         }
@@ -177,12 +195,23 @@ pub fn format_fort14(mesh: &Mesh) -> Result<String> {
     let _ = writeln!(out, "{} = Number of land boundaries", land.len());
     let _ = writeln!(out, "{} = Total number of land boundary nodes", land_total);
     for (i, ns) in land.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "{} 0 = Number of nodes for land boundary {}",
-            ns.nodes.len(),
-            i + 1
-        );
+        if let Some(label) = &ns.label {
+            let _ = writeln!(
+                out,
+                "{} 0 = Number of nodes for land boundary {} {}",
+                ns.nodes.len(),
+                i + 1,
+                label_marker(ns_index, label)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} 0 = Number of nodes for land boundary {}",
+                ns.nodes.len(),
+                i + 1
+            );
+        }
+        ns_index += 1;
         for &node in &ns.nodes {
             let _ = writeln!(out, "{}", node + 1);
         }

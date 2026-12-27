@@ -249,6 +249,7 @@ pub fn read(path: &Path) -> Result<Mesh> {
                 nodestrings.push(Nodestring {
                     tag: BoundaryTag::Open,
                     nodes: obc_nodes,
+                    label: None,
                 });
             }
         }
@@ -277,10 +278,12 @@ mod tests {
             Nodestring {
                 tag: BoundaryTag::Open,
                 nodes: vec![0, 1],
+                label: None,
             },
             Nodestring {
                 tag: BoundaryTag::Land,
                 nodes: vec![2, 3],
+                label: None,
             },
         ];
         mesh

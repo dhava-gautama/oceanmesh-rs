@@ -7,7 +7,8 @@ use rstar::{PointDistance, RTree, RTreeObject, AABB};
 use crate::error::MeshError;
 use crate::geometry::{
     closest_point_on_segment, min_angle_deg, point_segment_distance, signed_area,
-    triangle_angles_deg, triangle_area, triangle_aspect_ratio, triangle_quality, BBox, Point,
+    triangle_angles_deg, triangle_area, triangle_aspect_ratio, triangle_circumcenter,
+    triangle_quality, BBox, MultiPolygon, Point,
 };
 use crate::sizing::SizeGrid;
 
@@ -47,6 +48,8 @@ impl BoundaryTag {
 pub struct Nodestring {
     pub tag: BoundaryTag,
     pub nodes: Vec<u32>,
+    /// Optional semantic label (e.g. ``north_strait``) for open boundaries.
+    pub label: Option<String>,
 }
 
 /// A tagged internal constraint polyline (PSLG breakline) preserved in a mesh.
@@ -129,6 +132,58 @@ pub struct QualityReport {
     pub rx0_mean: f64,
     /// Minimum explicit gravity-wave CFL timestep over mesh edges (seconds).
     pub cfl_dt: f64,
+    /// Number of triangles with an angle greater than 120 degrees.
+    pub obtuse_count: usize,
+    /// Fraction of triangles with an angle greater than 120 degrees.
+    pub obtuse_fraction: f64,
+    /// Mean finite-volume orthogonality deviation over interior edges (degrees).
+    pub fv_orthogonality_mean_deg: f64,
+    /// Maximum finite-volume orthogonality deviation over interior edges (degrees).
+    pub fv_orthogonality_max_deg: f64,
+    /// Mean dimensionless circumcenter-to-centroid offset (divided by longest edge).
+    pub fv_circumcenter_offset_mean: f64,
+    /// Maximum dimensionless circumcenter-to-centroid offset.
+    pub fv_circumcenter_offset_max: f64,
+}
+
+/// Options for the deterministic finite-volume orthogonality optimizer.
+#[derive(Clone, Debug)]
+pub struct FvOptimizeParams {
+    pub max_iter: usize,
+    pub obtuse_angle_deg: f64,
+    pub min_angle_deg: f64,
+    pub smoothing: f64,
+    pub flip_obtuse: bool,
+    pub smooth_interior: bool,
+}
+
+impl Default for FvOptimizeParams {
+    fn default() -> Self {
+        Self {
+            max_iter: 6,
+            obtuse_angle_deg: 120.0,
+            min_angle_deg: 20.0,
+            smoothing: 0.25,
+            flip_obtuse: true,
+            smooth_interior: true,
+        }
+    }
+}
+
+/// Summary returned by finite-volume orthogonality optimization.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FvOptimizeReport {
+    pub iterations: usize,
+    pub flips: usize,
+    pub smoothed_moves: usize,
+    pub obtuse_before: usize,
+    pub obtuse_after: usize,
+    pub min_angle_before_deg: f64,
+    pub min_angle_after_deg: f64,
+    pub orthogonality_mean_before_deg: f64,
+    pub orthogonality_mean_after_deg: f64,
+    pub orthogonality_max_before_deg: f64,
+    pub orthogonality_max_after_deg: f64,
 }
 
 /// Summary returned by deterministic bathymetry smoothing.
@@ -312,6 +367,12 @@ impl Mesh {
                 rx0: f64::NAN,
                 rx0_mean: f64::NAN,
                 cfl_dt: f64::NAN,
+                obtuse_count: 0,
+                obtuse_fraction: f64::NAN,
+                fv_orthogonality_mean_deg: f64::NAN,
+                fv_orthogonality_max_deg: f64::NAN,
+                fv_circumcenter_offset_mean: f64::NAN,
+                fv_circumcenter_offset_max: f64::NAN,
             };
         }
         let mut min_area = f64::INFINITY;
@@ -326,6 +387,7 @@ impl Mesh {
         let mut max_skewness = 0.0_f64;
         let mut cfl_min = f64::INFINITY;
         let mut cfl_max = f64::NEG_INFINITY;
+        let mut obtuse_count = 0usize;
 
         for &tri in &self.elements {
             let (a, b, c) = self.triangle_points(tri);
@@ -338,6 +400,9 @@ impl Mesh {
             let tri_max = angles[0].max(angles[1]).max(angles[2]);
             min_angle = min_angle.min(tri_min);
             max_angle = max_angle.max(tri_max);
+            if tri_max > 120.0 {
+                obtuse_count += 1;
+            }
             min_angles.push(tri_min);
             qualities.push(triangle_quality(a, b, c));
             max_aspect = max_aspect.max(triangle_aspect_ratio(a, b, c));
@@ -371,6 +436,7 @@ impl Mesh {
         let median_min_angle = median_sorted(&min_angles);
         let median_quality = median_sorted(&qualities);
         let (rx0, rx0_mean, cfl_dt) = self.bathymetry_diagnostics();
+        let fv = self.fv_stats();
 
         QualityReport {
             n_nodes: self.nodes.len(),
@@ -393,7 +459,106 @@ impl Mesh {
             rx0,
             rx0_mean,
             cfl_dt,
+            obtuse_count,
+            obtuse_fraction: obtuse_count as f64 / n_elements as f64,
+            fv_orthogonality_mean_deg: fv.ortho_mean,
+            fv_orthogonality_max_deg: fv.ortho_max,
+            fv_circumcenter_offset_mean: fv.offset_mean,
+            fv_circumcenter_offset_max: fv.offset_max,
         }
+    }
+
+    /// Finite-volume orthogonality and circumcenter-offset diagnostics.
+    fn fv_stats(&self) -> FvStats {
+        self.fv_stats_with_centers().0
+    }
+
+    /// Compute FV diagnostics and return circumcenters for reuse by optimization.
+    fn fv_stats_with_centers(&self) -> (FvStats, Vec<Option<Point>>) {
+        let n_tri = self.elements.len();
+        if n_tri == 0 {
+            return (
+                FvStats {
+                    ortho_mean: f64::NAN,
+                    ortho_max: f64::NAN,
+                    offset_mean: f64::NAN,
+                    offset_max: f64::NAN,
+                },
+                Vec::new(),
+            );
+        }
+        let mut centers: Vec<Option<Point>> = Vec::with_capacity(n_tri);
+        let mut centroids: Vec<Point> = Vec::with_capacity(n_tri);
+        let mut offset_sum = 0.0;
+        let mut offset_max = 0.0_f64;
+        let mut offset_count = 0usize;
+        for &tri in &self.elements {
+            let (a, b, c) = self.triangle_points(tri);
+            let cc = triangle_circumcenter(a, b, c);
+            let centroid = Point::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+            if let Some(center) = cc {
+                let longest = a
+                    .distance(b)
+                    .max(b.distance(c))
+                    .max(c.distance(a))
+                    .max(f64::MIN_POSITIVE);
+                let ratio = center.distance(centroid) / longest;
+                if ratio.is_finite() {
+                    offset_sum += ratio;
+                    offset_max = offset_max.max(ratio);
+                    offset_count += 1;
+                }
+            }
+            centers.push(cc);
+            centroids.push(centroid);
+        }
+        let mut edge_adj: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for (ti, tri) in self.elements.iter().enumerate() {
+            for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edge_adj.entry(edge_key(e.0, e.1)).or_default().push(ti);
+            }
+        }
+        let mut ortho_sum = 0.0;
+        let mut ortho_max = 0.0_f64;
+        let mut ortho_count = 0usize;
+        for (&(ea, eb), tris) in &edge_adj {
+            if tris.len() != 2 {
+                continue;
+            }
+            let c1 = centroids[tris[0]];
+            let c2 = centroids[tris[1]];
+            let pa = self.nodes[ea as usize];
+            let pb = self.nodes[eb as usize];
+            let edge_vec = pb.sub(pa);
+            let edge_len = edge_vec.x.hypot(edge_vec.y);
+            let delta = c2.sub(c1);
+            let delta_len = delta.x.hypot(delta.y);
+            let angle = if edge_len <= 1e-30 || delta_len <= 1e-30 {
+                0.0
+            } else {
+                let normal = Point::new(-edge_vec.y / edge_len, edge_vec.x / edge_len);
+                let cos = (delta.dot(normal) / delta_len).abs().clamp(0.0, 1.0);
+                cos.acos().to_degrees()
+            };
+            ortho_sum += angle;
+            ortho_max = ortho_max.max(angle);
+            ortho_count += 1;
+        }
+        let stats = FvStats {
+            ortho_mean: if ortho_count > 0 {
+                ortho_sum / ortho_count as f64
+            } else {
+                0.0
+            },
+            ortho_max,
+            offset_mean: if offset_count > 0 {
+                offset_sum / offset_count as f64
+            } else {
+                0.0
+            },
+            offset_max,
+        };
+        (stats, centers)
     }
 
     /// Sorted unique undirected edges of the triangulation.
@@ -811,27 +976,57 @@ impl Mesh {
     /// within a small tolerance of any open-boundary polyline are tagged Open;
     /// all remaining boundary edges are tagged Land.
     pub fn assign_nodestrings_from_open_boundaries(&mut self, open_boundaries: &[Vec<Point>]) {
+        self.assign_nodestrings_from_open_boundaries_labeled(open_boundaries, &[]);
+    }
+
+    /// Assign tagged nodestrings with optional labels per open-boundary polyline.
+    pub fn assign_nodestrings_from_open_boundaries_labeled(
+        &mut self,
+        open_boundaries: &[Vec<Point>],
+        labels: &[Option<String>],
+    ) {
         let edges = self.boundary_edges();
         let edge_set: BTreeSet<(u32, u32)> = edges.iter().copied().collect();
-        let open_segments: Vec<(Point, Point)> = open_boundaries
+        struct OpenSegment {
+            a: Point,
+            b: Point,
+            label: Option<String>,
+        }
+        let open_segments: Vec<OpenSegment> = open_boundaries
             .iter()
-            .flat_map(|line| line.windows(2).map(|w| (w[0], w[1])))
+            .enumerate()
+            .flat_map(|(line_idx, line)| {
+                let label = labels.get(line_idx).cloned().flatten();
+                line.windows(2).map(move |w| OpenSegment {
+                    a: w[0],
+                    b: w[1],
+                    label: label.clone(),
+                })
+            })
             .collect();
 
-        let is_open = |a: u32, b: u32| -> bool {
+        let classify = |a: u32, b: u32| -> (BoundaryTag, Option<String>) {
             let pa = self.nodes[a as usize];
             let pb = self.nodes[b as usize];
             let mid = pa.midpoint(pb);
             let tol = 1e-5 * pa.distance(pb).max(1.0) + 1e-9;
-            open_segments
-                .iter()
-                .any(|&(s0, s1)| point_segment_distance(mid, s0, s1) <= tol)
+            let mut best: Option<(f64, Option<String>)> = None;
+            for seg in &open_segments {
+                let d = point_segment_distance(mid, seg.a, seg.b);
+                if d <= tol && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                    best = Some((d, seg.label.clone()));
+                }
+            }
+            match best {
+                Some((_, label)) => (BoundaryTag::Open, label),
+                None => (BoundaryTag::Land, None),
+            }
         };
 
         let mut nodestrings = Vec::new();
         for loop_nodes in self.boundary_loops() {
             let k = loop_nodes.len();
-            let mut tags: Vec<BoundaryTag> = Vec::with_capacity(k);
+            let mut keys: Vec<(BoundaryTag, Option<String>)> = Vec::with_capacity(k);
             let mut all_edges_present = true;
             for i in 0..k {
                 let a = loop_nodes[i];
@@ -840,46 +1035,45 @@ impl Mesh {
                     all_edges_present = false;
                     break;
                 }
-                tags.push(if is_open(a, b) {
-                    BoundaryTag::Open
-                } else {
-                    BoundaryTag::Land
-                });
+                keys.push(classify(a, b));
             }
             if !all_edges_present {
                 continue;
             }
-            if tags.iter().all(|&t| t == tags[0]) {
+            if keys.iter().all(|k| *k == keys[0]) {
                 nodestrings.push(Nodestring {
-                    tag: tags[0],
+                    tag: keys[0].0,
                     nodes: loop_nodes,
+                    label: keys[0].1.clone(),
                 });
                 continue;
             }
-            // Start at a tag transition so cyclic runs split cleanly.
+            // Start at a key transition so cyclic runs split cleanly.
             let start = (0..k)
-                .find(|&i| tags[i] != tags[(i + k - 1) % k])
+                .find(|&i| keys[i] != keys[(i + k - 1) % k])
                 .unwrap_or(0);
-            let mut run_tag = tags[start];
+            let mut run_key = keys[start].clone();
             let mut run_nodes = vec![loop_nodes[start]];
             for step in 0..k {
                 let i = (start + step) % k;
-                let tag = tags[i];
+                let key = keys[i].clone();
                 let next_node = loop_nodes[(i + 1) % k];
-                if tag != run_tag {
+                if key != run_key {
                     nodestrings.push(Nodestring {
-                        tag: run_tag,
+                        tag: run_key.0,
                         nodes: std::mem::take(&mut run_nodes),
+                        label: run_key.1.clone(),
                     });
-                    run_tag = tag;
+                    run_key = key;
                     run_nodes.push(loop_nodes[i]);
                 }
                 run_nodes.push(next_node);
             }
             if run_nodes.len() >= 2 {
                 nodestrings.push(Nodestring {
-                    tag: run_tag,
+                    tag: run_key.0,
                     nodes: run_nodes,
+                    label: run_key.1,
                 });
             }
         }
@@ -1189,6 +1383,522 @@ impl Mesh {
         moved_total
     }
 
+    fn fv_flip_obtuse(
+        &mut self,
+        obtuse_angle_deg: f64,
+        min_angle_floor_deg: f64,
+        area_eps: f64,
+    ) -> usize {
+        let protected: BTreeSet<(u32, u32)> = self.constraint_edges().into_iter().collect();
+        type EdgeAdjacency = BTreeMap<(u32, u32), Vec<(usize, u32, u32)>>;
+        let mut edge_map: EdgeAdjacency = BTreeMap::new();
+        for (ti, tri) in self.elements.iter().enumerate() {
+            for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edge_map
+                    .entry(edge_key(e.0, e.1))
+                    .or_default()
+                    .push((ti, e.0, e.1));
+            }
+        }
+        let mut touched_vertices: BTreeSet<u32> = BTreeSet::new();
+        let mut flips: Vec<(usize, usize, [u32; 3], [u32; 3])> = Vec::new();
+        for (&(a, b), adj) in &edge_map {
+            if adj.len() != 2 || protected.contains(&(a, b)) {
+                continue;
+            }
+            if touched_vertices.contains(&a) || touched_vertices.contains(&b) {
+                continue;
+            }
+            let mut t_ab: Option<(usize, u32)> = None;
+            let mut t_ba: Option<(usize, u32)> = None;
+            for &(ti, from, to) in adj {
+                let tri = self.elements[ti];
+                let opp = tri
+                    .iter()
+                    .copied()
+                    .find(|&v| v != from && v != to)
+                    .unwrap_or(from);
+                if from == a && to == b {
+                    t_ab = Some((ti, opp));
+                } else if from == b && to == a {
+                    t_ba = Some((ti, opp));
+                }
+            }
+            let (Some((t1, c)), Some((t2, d))) = (t_ab, t_ba) else {
+                continue;
+            };
+            if t1 == t2 || c == d {
+                continue;
+            }
+            let old_t1 = self.triangle_points(self.elements[t1]);
+            let old_t2 = self.triangle_points(self.elements[t2]);
+            let old_angles1 = triangle_angles_deg(old_t1.0, old_t1.1, old_t1.2);
+            let old_angles2 = triangle_angles_deg(old_t2.0, old_t2.1, old_t2.2);
+            let old_max = old_angles1[0]
+                .max(old_angles1[1])
+                .max(old_angles1[2])
+                .max(old_angles2[0].max(old_angles2[1]).max(old_angles2[2]));
+            if old_max <= obtuse_angle_deg - 1e-9 {
+                continue;
+            }
+            let old_min = old_angles1[0]
+                .min(old_angles1[1])
+                .min(old_angles1[2])
+                .min(old_angles2[0].min(old_angles2[1]).min(old_angles2[2]));
+            let new1 = [c, a, d];
+            let new2 = [c, d, b];
+            let p1 = self.triangle_points(new1);
+            let p2 = self.triangle_points(new2);
+            if signed_area(p1.0, p1.1, p1.2) <= area_eps
+                || signed_area(p2.0, p2.1, p2.2) <= area_eps
+            {
+                continue;
+            }
+            let a1 = triangle_angles_deg(p1.0, p1.1, p1.2);
+            let a2 = triangle_angles_deg(p2.0, p2.1, p2.2);
+            let new_min = a1[0].min(a1[1]).min(a1[2]).min(a2[0].min(a2[1]).min(a2[2]));
+            let new_max = a1[0].max(a1[1]).max(a1[2]).max(a2[0].max(a2[1]).max(a2[2]));
+            let floor = old_min.min(min_angle_floor_deg);
+            if new_min + 1e-9 < floor || new_max + 1e-6 >= old_max {
+                continue;
+            }
+            if edge_map.contains_key(&edge_key(c, d)) {
+                continue;
+            }
+            if touched_vertices.contains(&c) || touched_vertices.contains(&d) {
+                continue;
+            }
+            for v in [a, b, c, d] {
+                touched_vertices.insert(v);
+            }
+            flips.push((t1, t2, new1, new2));
+        }
+        for (t1, t2, new1, new2) in &flips {
+            self.elements[*t1] = *new1;
+            self.elements[*t2] = *new2;
+        }
+        flips.len()
+    }
+
+    fn fv_smooth_interior(
+        &mut self,
+        smoothing: f64,
+        min_angle_floor_deg: f64,
+        area_eps: f64,
+    ) -> usize {
+        let n = self.nodes.len();
+        let boundary = self.boundary_vertex_set();
+        let constraint_vertices = self.constraint_vertex_set();
+        let mut neighbors: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (ti, tri) in self.elements.iter().enumerate() {
+            let [a, b, c] = *tri;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                neighbors[u as usize].push(v);
+                neighbors[v as usize].push(u);
+            }
+            for v in tri {
+                incident[*v as usize].push(ti);
+            }
+        }
+        for list in &mut neighbors {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let objective = |mesh: &Mesh, tris: &[usize]| -> f64 {
+            let mut sum = 0.0;
+            for &ti in tris {
+                let (a, b, c) = mesh.triangle_points(mesh.elements[ti]);
+                let angles = triangle_angles_deg(a, b, c);
+                for ang in angles {
+                    let d = ang - 60.0;
+                    sum += d * d;
+                }
+            }
+            sum
+        };
+        let mut moved = 0usize;
+        for v in 0..n {
+            if boundary.contains(&(v as u32))
+                || constraint_vertices.contains(&(v as u32))
+                || incident[v].is_empty()
+            {
+                continue;
+            }
+            let old = self.nodes[v];
+            let mut old_min = f64::INFINITY;
+            for &ti in &incident[v] {
+                let (a, b, c) = self.triangle_points(self.elements[ti]);
+                let angles = triangle_angles_deg(a, b, c);
+                old_min = old_min.min(angles[0].min(angles[1]).min(angles[2]));
+            }
+            let old_obj = objective(self, &incident[v]);
+            let count = neighbors[v].len() as f64;
+            let mean_edge_len = neighbors[v]
+                .iter()
+                .map(|&u| old.distance(self.nodes[u as usize]))
+                .sum::<f64>()
+                / count;
+            if mean_edge_len <= 0.0 {
+                continue;
+            }
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            let mut weight = 0.0;
+            for &ti in &incident[v] {
+                let (a, b, c) = self.triangle_points(self.elements[ti]);
+                let area = triangle_area(a, b, c);
+                if area <= 0.0 {
+                    continue;
+                }
+                let centroid = Point::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+                let longest = a
+                    .distance(b)
+                    .max(b.distance(c))
+                    .max(c.distance(a))
+                    .max(f64::MIN_POSITIVE);
+                let center = triangle_circumcenter(a, b, c)
+                    .filter(|cc| cc.distance(centroid) <= 1.5 * longest)
+                    .unwrap_or(centroid);
+                let target =
+                    Point::new(0.5 * (centroid.x + center.x), 0.5 * (centroid.y + center.y));
+                sx += target.x * area;
+                sy += target.y * area;
+                weight += area;
+            }
+            if weight <= 0.0 {
+                continue;
+            }
+            let target = Point::new(sx / weight, sy / weight);
+            let candidate = Point::new(
+                old.x + smoothing * (target.x - old.x),
+                old.y + smoothing * (target.y - old.y),
+            );
+            let mut valid = true;
+            for &u in &neighbors[v] {
+                if candidate.distance(self.nodes[u as usize]) < 0.30 * mean_edge_len {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            self.nodes[v] = candidate;
+            for &ti in &incident[v] {
+                let (a, b, c) = self.triangle_points(self.elements[ti]);
+                if signed_area(a, b, c) <= area_eps {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid {
+                let mut new_min = f64::INFINITY;
+                for &ti in &incident[v] {
+                    let (a, b, c) = self.triangle_points(self.elements[ti]);
+                    let angles = triangle_angles_deg(a, b, c);
+                    new_min = new_min.min(angles[0].min(angles[1]).min(angles[2]));
+                }
+                let new_obj = objective(self, &incident[v]);
+                if new_min + 1e-9 < old_min.min(min_angle_floor_deg) || new_obj >= old_obj - 1e-12 {
+                    valid = false;
+                }
+            }
+            if valid {
+                moved += 1;
+            } else {
+                self.nodes[v] = old;
+            }
+        }
+        moved
+    }
+
+    /// Deterministic finite-volume orthogonality optimization.
+    ///
+    /// Obtuse triangles are reduced by flipping interior non-constraint edges
+    /// and free interior vertices are shifted toward an area-weighted
+    /// centroid/circumcenter target. Boundary vertices and vertices/edges in
+    /// PSLG constraint groups are locked. Triangle orientation, strict
+    /// positive areas, 2-manifold topology, and fixed-seed determinism are
+    /// preserved.
+    pub fn optimize_fv(&mut self, params: &FvOptimizeParams) -> FvOptimizeReport {
+        let before = self.quality(None);
+        let mut report = FvOptimizeReport {
+            min_angle_before_deg: before.min_angle_deg,
+            min_angle_after_deg: before.min_angle_deg,
+            obtuse_before: before.obtuse_count,
+            obtuse_after: before.obtuse_count,
+            orthogonality_mean_before_deg: before.fv_orthogonality_mean_deg,
+            orthogonality_mean_after_deg: before.fv_orthogonality_mean_deg,
+            orthogonality_max_before_deg: before.fv_orthogonality_max_deg,
+            orthogonality_max_after_deg: before.fv_orthogonality_max_deg,
+            ..FvOptimizeReport::default()
+        };
+        if self.elements.is_empty() {
+            return report;
+        }
+        let scale = self
+            .bbox()
+            .map_or(1.0, |b| b.width().max(b.height()).max(1.0));
+        let area_eps = 1e-14 * scale * scale;
+        let min_floor = params.min_angle_deg.clamp(0.0, 60.0);
+        let smoothing = params.smoothing.clamp(0.0, 1.0);
+        let max_iter = params.max_iter.max(1);
+        for _ in 0..max_iter {
+            let mut changed = false;
+            if params.flip_obtuse {
+                let flips = self.fv_flip_obtuse(params.obtuse_angle_deg, min_floor, area_eps);
+                report.flips += flips;
+                changed |= flips > 0;
+            }
+            if params.smooth_interior && smoothing > 0.0 {
+                let moves = self.fv_smooth_interior(smoothing, min_floor, area_eps);
+                report.smoothed_moves += moves;
+                changed |= moves > 0;
+            }
+            report.iterations += 1;
+            if !changed {
+                break;
+            }
+        }
+        let after = self.quality(None);
+        report.min_angle_after_deg = after.min_angle_deg;
+        report.obtuse_after = after.obtuse_count;
+        report.orthogonality_mean_after_deg = after.fv_orthogonality_mean_deg;
+        report.orthogonality_max_after_deg = after.fv_orthogonality_max_deg;
+        report
+    }
+
+    /// Extract a valid 2-manifold sub-mesh whose element centroids lie inside
+    /// ``domain``. Elevation, constraint tags, and boundary open/land labels
+    /// are preserved; new cut boundary segments are tagged as land.
+    pub fn clip_to_domain(&self, domain: &MultiPolygon) -> Result<Mesh, MeshError> {
+        if domain.is_empty() {
+            return Err(MeshError::InvalidInput(
+                "clip domain contains no polygons".into(),
+            ));
+        }
+        if self.elements.is_empty() {
+            return Err(MeshError::InvalidInput(
+                "cannot clip a mesh with no elements".into(),
+            ));
+        }
+        let index = crate::geometry::DomainIndex::new(domain.clone());
+        let mut old_to_new: Vec<Option<u32>> = vec![None; self.nodes.len()];
+        let mut new_to_old: Vec<u32> = Vec::new();
+        let mut new_nodes: Vec<Point> = Vec::new();
+        let mut new_z: Vec<f64> = Vec::new();
+        let mut new_elements: Vec<[u32; 3]> = Vec::new();
+        let mut kept = 0usize;
+        for tri in &self.elements {
+            let (a, b, c) = self.triangle_points(*tri);
+            let centroid = Point::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+            if !index.locate(centroid).is_inside_or_boundary() {
+                continue;
+            }
+            let mut mapped = [0u32; 3];
+            for (k, &v) in tri.iter().enumerate() {
+                let vi = v as usize;
+                let ni = if let Some(existing) = old_to_new[vi] {
+                    existing
+                } else {
+                    let fresh = new_nodes.len() as u32;
+                    old_to_new[vi] = Some(fresh);
+                    new_nodes.push(self.nodes[vi]);
+                    new_z.push(self.z.get(vi).copied().unwrap_or(0.0));
+                    new_to_old.push(v);
+                    fresh
+                };
+                mapped[k] = ni;
+            }
+            new_elements.push(mapped);
+            kept += 1;
+        }
+        if kept == 0 {
+            return Err(MeshError::InvalidInput(
+                "clip polygon contains no mesh elements".into(),
+            ));
+        }
+
+        // Record boundary edge metadata (tag + label) from original nodestrings.
+        let orig_boundary: BTreeSet<(u32, u32)> = self
+            .boundary_edges()
+            .into_iter()
+            .map(|(a, b)| edge_key(a, b))
+            .collect();
+        let mut edge_info: BTreeMap<(u32, u32), (BoundaryTag, Option<String>)> = BTreeMap::new();
+        for ns in &self.nodestrings {
+            let k = ns.nodes.len();
+            for i in 0..k {
+                let a = ns.nodes[i];
+                let b = ns.nodes[(i + 1) % k];
+                if i + 1 == k && !orig_boundary.contains(&edge_key(a, b)) {
+                    continue;
+                }
+                edge_info.insert(edge_key(a, b), (ns.tag, ns.label.clone()));
+            }
+        }
+        let mut out = Mesh::new(self.title.clone(), new_nodes, new_z, new_elements)
+            .map_err(MeshError::InvalidInput)?;
+        // Rebuild boundary nodestrings from the clipped boundary loops.
+        let boundary = out.boundary_edges();
+        let boundary_set: BTreeSet<(u32, u32)> = boundary.iter().copied().collect();
+        let mut new_edge_info: BTreeMap<(u32, u32), (BoundaryTag, Option<String>)> =
+            BTreeMap::new();
+        for &(a, b) in &boundary {
+            let oa = new_to_old[a as usize];
+            let ob = new_to_old[b as usize];
+            let info = edge_info
+                .get(&edge_key(oa, ob))
+                .cloned()
+                .unwrap_or((BoundaryTag::Land, None));
+            new_edge_info.insert(edge_key(a, b), info);
+        }
+        let mut nodestrings: Vec<Nodestring> = Vec::new();
+        for loop_nodes in out.boundary_loops() {
+            let k = loop_nodes.len();
+            let mut keys: Vec<(BoundaryTag, Option<String>)> = Vec::with_capacity(k);
+            let mut all_edges_present = true;
+            for i in 0..k {
+                let a = loop_nodes[i];
+                let b = loop_nodes[(i + 1) % k];
+                if !boundary_set.contains(&(a, b)) {
+                    all_edges_present = false;
+                    break;
+                }
+                keys.push(
+                    new_edge_info
+                        .get(&edge_key(a, b))
+                        .cloned()
+                        .unwrap_or((BoundaryTag::Land, None)),
+                );
+            }
+            if !all_edges_present {
+                continue;
+            }
+            if keys.iter().all(|key| *key == keys[0]) {
+                nodestrings.push(Nodestring {
+                    tag: keys[0].0,
+                    nodes: loop_nodes,
+                    label: keys[0].1.clone(),
+                });
+                continue;
+            }
+            let start = (0..k)
+                .find(|&i| keys[i] != keys[(i + k - 1) % k])
+                .unwrap_or(0);
+            let mut run_key = keys[start].clone();
+            let mut run_nodes = vec![loop_nodes[start]];
+            for step in 0..k {
+                let i = (start + step) % k;
+                let key = keys[i].clone();
+                let next_node = loop_nodes[(i + 1) % k];
+                if key != run_key {
+                    nodestrings.push(Nodestring {
+                        tag: run_key.0,
+                        nodes: std::mem::take(&mut run_nodes),
+                        label: run_key.1.clone(),
+                    });
+                    run_key = key;
+                    run_nodes.push(loop_nodes[i]);
+                }
+                run_nodes.push(next_node);
+            }
+            if run_nodes.len() >= 2 {
+                nodestrings.push(Nodestring {
+                    tag: run_key.0,
+                    nodes: run_nodes,
+                    label: run_key.1,
+                });
+            }
+        }
+        nodestrings.sort_by_key(|ns| ns.tag);
+        out.nodestrings = nodestrings;
+
+        // Preserve constraint groups whose edges survive the clip.
+        let mut clipped_edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+        for tri in &out.elements {
+            for e in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                *clipped_edge_counts.entry(edge_key(e.0, e.1)).or_insert(0) += 1;
+            }
+        }
+        let has_edge = |a: u32, b: u32| clipped_edge_counts.contains_key(&edge_key(a, b));
+        for group in &self.constraint_groups {
+            let mapped: Vec<Option<u32>> = group
+                .nodes
+                .iter()
+                .map(|&v| old_to_new.get(v as usize).copied().flatten())
+                .collect();
+            let n = mapped.len();
+            if n < 2 {
+                continue;
+            }
+            let closing_ok = group.closed && n > 1 && mapped.iter().all(|m| m.is_some()) && {
+                let first = mapped[0].unwrap();
+                let last = mapped[n - 1].unwrap();
+                let mut ok = has_edge(first, last);
+                for w in mapped.windows(2) {
+                    if !has_edge(w[0].unwrap(), w[1].unwrap()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            };
+            if closing_ok {
+                out.constraint_groups.push(ConstraintGroup {
+                    tag: group.tag.clone(),
+                    nodes: mapped.into_iter().map(|m| m.unwrap()).collect(),
+                    closed: true,
+                });
+                continue;
+            }
+            let mut run: Vec<u32> = Vec::new();
+            for m in mapped {
+                match m {
+                    Some(node) => {
+                        let connected = run.last().is_none_or(|&prev| has_edge(prev, node));
+                        if connected {
+                            if run.last().copied() != Some(node) {
+                                run.push(node);
+                            }
+                        } else {
+                            if run.len() >= 2 {
+                                out.constraint_groups.push(ConstraintGroup {
+                                    tag: group.tag.clone(),
+                                    nodes: std::mem::take(&mut run),
+                                    closed: false,
+                                });
+                            } else {
+                                run.clear();
+                            }
+                            run.push(node);
+                        }
+                    }
+                    None => {
+                        if run.len() >= 2 {
+                            out.constraint_groups.push(ConstraintGroup {
+                                tag: group.tag.clone(),
+                                nodes: std::mem::take(&mut run),
+                                closed: false,
+                            });
+                        } else {
+                            run.clear();
+                        }
+                    }
+                }
+            }
+            if run.len() >= 2 {
+                out.constraint_groups.push(ConstraintGroup {
+                    tag: group.tag.clone(),
+                    nodes: run,
+                    closed: false,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     fn boundary_vertex_set(&self) -> BTreeSet<u32> {
         let mut set = BTreeSet::new();
         for (a, b) in self.boundary_edges() {
@@ -1407,6 +2117,13 @@ impl Mesh {
         }
         roots.len()
     }
+}
+
+struct FvStats {
+    ortho_mean: f64,
+    ortho_max: f64,
+    offset_mean: f64,
+    offset_max: f64,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -1,6 +1,6 @@
 {
   "environment": {
-    "timestamp_utc": "2026-12-27T05:57:06Z",
+    "timestamp_utc": "2026-12-27T13:11:12Z",
     "os": "Linux",
     "os_release": "6.6.114.1-microsoft-standard-WSL2",
     "architecture": "x86_64",
@@ -9,7 +9,7 @@
     "memory_gb": 5.8,
     "python_version": "3.12.3",
     "rustc_version": "rustc 1.85.0 (4d91de4e4 2025-02-17)",
-    "oceanmesh_rs_version": "0.1.0",
+    "oceanmesh_rs_version": "0.3.0",
     "rust_profile": "release (lto = thin, codegen-units = 1)",
     "data_source_mode": "topobathy (DEMNAS + BATNAS)"
   },
@@ -42,24 +42,25 @@
         "smooth_iter": 400
       },
       "timings_s": {
-        "geodata": 3.802783626015298,
-        "edgefx": 0.15669410093687475,
-        "meshgen": 1.6520589779829606,
-        "bathymetry_smoothing": 0.17986433603800833,
-        "io_three_formats": 0.026459641056135297,
-        "total_wall": 5.817860682029277
+        "geodata": 3.9624459120677784,
+        "edgefx": 0.808470894000493,
+        "meshgen": 1.8978474580217153,
+        "bathymetry_smoothing": 0.17982658999972045,
+        "io_three_formats": 0.029757339041680098,
+        "total_wall": 6.878348193131387
       },
-      "meshgen_wall_s": 1.6520589779829606,
-      "throughput_elements_per_s": 18796.54444172046,
-      "peak_rss_mb": 161.6953125,
-      "io_total_mb": 5.508729,
+      "meshgen_wall_s": 1.8978474580217153,
+      "throughput_elements_per_s": 16362.221246363568,
+      "peak_rss_mb": 163.40625,
+      "io_total_mb": 5.508843,
       "mesh": {
         "n_nodes": 16870,
         "n_elements": 31053,
         "n_open_nodestrings": 3,
         "n_land_nodestrings": 17,
-        "z_min_m": -151.98264504262661,
-        "z_max_m": 79.97694463705776,
+        "open_boundary_labels": [],
+        "z_min_m": -151.98264811476852,
+        "z_max_m": 79.97694472371097,
         "size_min_m": 60.000273502729875,
         "size_max_m": 2844.0658560493694
       },
@@ -67,37 +68,188 @@
         "n_nodes": 16870,
         "n_elements": 31053,
         "n_nodestrings": 20,
-        "total_area": 717535579.0136935,
-        "min_area": 678.5814375787858,
-        "max_area": 704059.8341587323,
-        "min_angle_deg": 23.69487584627226,
-        "median_min_angle_deg": 49.45133181482799,
+        "total_area": 717535579.0136966,
+        "min_area": 678.5814763983645,
+        "max_area": 704059.7618572396,
+        "min_angle_deg": 23.694875497935026,
+        "median_min_angle_deg": 49.451331872982514,
         "max_angle_deg": 123.6812414370367,
-        "mean_quality": 0.9488911772991482,
-        "min_quality": 0.5544251451642138,
-        "median_quality": 0.9637854176484857,
-        "max_aspect_ratio": 4.03172269107682,
-        "mean_skewness": 0.18354173697576934,
-        "max_skewness": 0.605085402562129,
+        "mean_quality": 0.9488911744824757,
+        "min_quality": 0.554425175510757,
+        "median_quality": 0.9637854762574447,
+        "max_aspect_ratio": 4.0317224683415995,
+        "mean_skewness": 0.18354174350785135,
+        "max_skewness": 0.6050854083677495,
         "cfl_min": null,
         "cfl_max": null,
         "rx0": 0.2500000000008535,
         "rx0_max": 0.2500000000008535,
-        "rx0_mean": 0.06788893938982617,
-        "cfl_dt": 1.1271188765764737
+        "rx0_mean": 0.0678889393932161,
+        "cfl_dt": 1.1271193371628316,
+        "obtuse_count": 2,
+        "obtuse_fraction": 6.440601552184974e-05,
+        "fv_orthogonality_mean_deg": 4.439753599807901,
+        "fv_orthogonality_max_deg": 36.97187854589958,
+        "fv_circumcenter_offset_mean": 0.07889902757623196,
+        "fv_circumcenter_offset_max": 0.42192831321655905
       },
       "bathymetry_smoothing": {
         "iterations": 380,
-        "initial_rx0": 0.9993311583590798,
+        "initial_rx0": 0.9993311583990246,
         "final_rx0": 0.2500000000008535,
         "converged": true,
-        "max_change_m": 31.848188776768474
+        "max_change_m": 31.848180823253152
       },
       "validation": {
         "valid": true,
         "errors": [],
         "n_boundary_loops": 15,
         "n_components": 4
+      }
+    },
+    {
+      "region": "merak_port_nested",
+      "resolution": "merak_port",
+      "data_source": "topobathy (DEMNAS + BATNAS) + nested refinements",
+      "sources": {
+        "demnas_sources": 49,
+        "batnas_sources": 4,
+        "raster_resolution_deg": 0.0005,
+        "contour_level_m": 0.0
+      },
+      "bbox_lonlat": [
+        105.55,
+        -6.25,
+        106.15,
+        -5.75
+      ],
+      "parameters": {
+        "h0_m": 900.0,
+        "max_el_m": 2800.0,
+        "wl": 60.0,
+        "dis": 0.12,
+        "grade": 0.2,
+        "max_iter": 18,
+        "seed": 42,
+        "max_rx0": 0.25,
+        "smooth_iter": 400,
+        "nested_patches": 2,
+        "port_h_target_m": 35.0,
+        "port_buffer_m": 500.0,
+        "corridor_h_target_m": 140.0,
+        "corridor_buffer_m": 400.0,
+        "fv_iterations": 6
+      },
+      "timings_s": {
+        "geodata": 6.230771658942103,
+        "edgefx": 0.5043373480439186,
+        "meshgen": 1.0927906460128725,
+        "bathymetry_smoothing": 0.026268782909028232,
+        "io_three_formats": 0.010061325039714575,
+        "total_wall": 7.971785217989236,
+        "fv_optimize_and_resample": 0.10755545704159886
+      },
+      "meshgen_wall_s": 1.0927906460128725,
+      "throughput_elements_per_s": 9338.476713022479,
+      "peak_rss_mb": 250.9609375,
+      "io_total_mb": 1.709224,
+      "mesh": {
+        "n_nodes": 5487,
+        "n_elements": 10205,
+        "n_open_nodestrings": 6,
+        "n_land_nodestrings": 9,
+        "open_boundary_labels": [
+          "east_banten_bay",
+          "north_java_sea",
+          "south_sunda_strait",
+          "west_sunda_strait"
+        ],
+        "z_min_m": -139.93366775662741,
+        "z_max_m": 52.042862624643675,
+        "size_min_m": 35.0,
+        "size_max_m": 2800.0000000000005
+      },
+      "quality": {
+        "n_nodes": 5487,
+        "n_elements": 10205,
+        "n_nodestrings": 15,
+        "total_area": 2415660838.931232,
+        "min_area": 308.3198127644363,
+        "max_area": 3641933.8440688876,
+        "min_angle_deg": 14.9387403567485,
+        "median_min_angle_deg": 49.157745867695084,
+        "max_angle_deg": 135.03688418219892,
+        "mean_quality": 0.9410753309497452,
+        "min_quality": 0.4056245935522046,
+        "median_quality": 0.9625942554174373,
+        "max_aspect_ratio": 5.436314696011903,
+        "mean_skewness": 0.19767338004192328,
+        "max_skewness": 0.7510209940541918,
+        "cfl_min": null,
+        "cfl_max": null,
+        "rx0": 0.25000000000088857,
+        "rx0_max": 0.25000000000088857,
+        "rx0_mean": 0.0798719793631529,
+        "cfl_dt": 1.4306252654745741,
+        "obtuse_count": 15,
+        "obtuse_fraction": 0.0014698677119059284,
+        "fv_orthogonality_mean_deg": 4.220040105173306,
+        "fv_orthogonality_max_deg": 53.799170325558336,
+        "fv_circumcenter_offset_mean": 0.08072774690148174,
+        "fv_circumcenter_offset_max": 0.5670639061134818
+      },
+      "bathymetry_smoothing": {
+        "iterations": 188,
+        "initial_rx0": 0.9985585714647052,
+        "final_rx0": 0.25000000000088857,
+        "converged": true,
+        "max_change_m": 77.66743494705483
+      },
+      "validation": {
+        "valid": true,
+        "errors": [],
+        "n_boundary_loops": 7,
+        "n_components": 1
+      },
+      "fv_optimize": {
+        "iterations": 6,
+        "flips": 8,
+        "smoothed_moves": 6149,
+        "obtuse_before": 29,
+        "obtuse_after": 15,
+        "min_angle_before_deg": 14.9387403567485,
+        "min_angle_after_deg": 14.9387403567485,
+        "orthogonality_mean_before_deg": 4.634117648075874,
+        "orthogonality_mean_after_deg": 4.220040105173306,
+        "orthogonality_max_before_deg": 53.799170325558336,
+        "orthogonality_max_after_deg": 53.799170325558336
+      },
+      "nested": {
+        "n_patches": 2,
+        "patches": [
+          {
+            "bbox": [
+              1344.3914425767289,
+              -6858.535203911071,
+              29880.658341435337,
+              21230.7195140337
+            ],
+            "spacing_m": 35.0,
+            "kind": "refinement",
+            "tag": "merak_port_pulau_merak_besar"
+          },
+          {
+            "bbox": [
+              -26723.08485017783,
+              -9680.838669834073,
+              32922.473655016554,
+              27646.2766593023
+            ],
+            "spacing_m": 140.0,
+            "kind": "refinement",
+            "tag": "merak_bakauheni_ferry_corridor"
+          }
+        ]
       }
     }
   ]

@@ -221,6 +221,23 @@ pub fn triangle_quality(a: Point, b: Point, c: Point) -> f64 {
 }
 
 /// Aspect ratio of a triangle (longest edge divided by twice the inradius, >= 1).
+/// Circumcenter of a triangle (returns `None` for degenerate collinear input).
+pub fn triangle_circumcenter(a: Point, b: Point, c: Point) -> Option<Point> {
+    let bx = b.x - a.x;
+    let by = b.y - a.y;
+    let cx = c.x - a.x;
+    let cy = c.y - a.y;
+    let d = 2.0 * (bx * cy - by * cx);
+    if d.abs() <= 1e-30 {
+        return None;
+    }
+    let b2 = bx * bx + by * by;
+    let c2 = cx * cx + cy * cy;
+    let ux = (cy * b2 - by * c2) / d;
+    let uy = (bx * c2 - cx * b2) / d;
+    Some(Point::new(a.x + ux, a.y + uy))
+}
+
 pub fn triangle_aspect_ratio(a: Point, b: Point, c: Point) -> f64 {
     let area = triangle_area(a, b, c);
     if area <= f64::MIN_POSITIVE {
