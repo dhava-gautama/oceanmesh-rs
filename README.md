@@ -175,6 +175,41 @@ ll.write_ugrid("merak_anyer_ugrid.nc")
 
 *Merak–Anyer (northern Sunda Strait) DEMNAS + BATNAS topobathy mesh — 16,870 nodes, 31,053 elements, minimum angle 23.69°, median minimum angle 49.45°, `rx0 = 0.25` after deterministic smoothing, `CFL dt = 1.13 s`; full domain (a) and nearshore zoom (b).*
 
+### Localized refinement zones, hard constraints, and projection scaling (v0.2.0)
+
+`EdgeFx` accepts localized refinement polygons and polylines through `RefinementZone` (NumPy arrays, Shapely geometries, or GeoJSON) with a local target edge length `h_target` and an optional transition `buffer`. Features are evaluated with `rstar` spatial indexes and blended through the gradient limiter, so `|∇h| <= grade` holds globally. Polylines refine a corridor of half-width `0.5 * h_target` around the line before transitioning back to the background over `buffer`. `GeoData` accepts internal hard-constraint polylines (breakwaters, seawalls, jetties, channels) with optional tags; `MeshGen` resamples them at the local size, inserts them into the constrained Delaunay triangulation, locks their nodes, and protects their edges during cleanup. `mesh.constraint_groups` and `mesh.constraint_edges` expose the preserved tagged constraints.
+
+For geographic/projected domains, `GeoData.projection_scale_factor` and `EdgeFx.scale_factor` report the local map scale `k = projected_length / geodesic_length`; `MeshGen` applies `h * k` in projected space so generated edge lengths match true geodesic target lengths at both the projection center and outer corners of wide domains. Planar domains keep `k = 1`.
+
+```python
+import numpy as np
+from oceanmesh_rs import EdgeFx, GeoData, MeshGen, RefinementZone
+
+outer = np.array([[0, 0], [12000, 0], [12000, 10000], [0, 10000]], float)
+port = np.array([[3000, 3000], [7000, 3000], [7000, 7000], [3000, 7000]], float)
+breakwater = np.array([[2500.0, 5000.0], [7500.0, 5000.0]], float)
+
+geodata = GeoData.from_planar(
+    [(outer, [])],
+    constraints=[{"geometry": breakwater, "tag": "breakwater"}],
+)
+edgefx = EdgeFx(
+    geodata,
+    h0=800.0,
+    max_el=2000.0,
+    grade=0.2,
+    grid_spacing=200.0,   # resolve the refinement zone on the sizing grid
+    refinements=[RefinementZone(port, 250.0, 500.0, kind="polygon", tag="port")],
+)
+mesh = MeshGen(geodata, edgefx, max_iter=10, seed=42).generate()
+print(mesh.constraint_groups[0].tag, mesh.constraint_edges.shape)
+print(edgefx.scale_factor(np.array([0.0, 0.0])))  # 1.0 for planar domains
+```
+
+![v0.2.0 refinement, constraints, and projection scale showcase](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/refinement_constraints_scale_showcase.png)
+
+*v0.2.0 showcase (`examples/refinement_constraints_showcase.py`): Sunda/Banten fixture mesh with a 350 m port refinement polygon, a 200 m channel corridor, and a tagged breakwater constraint (red), plus the wide-domain stereographic scale-factor check where center and outer-corner geodesic edge lengths match `h0 = 40 km`.*
+
 ### Public data and showcase examples
 
 Never commit raw bathymetry/coastline datasets; fetch them reproducibly on your machine:
@@ -189,6 +224,9 @@ python examples/banten_coastal_mesh.py --resolution medium
 
 # High-resolution DEMNAS + BATNAS topobathy mesh from local tile sources:
 python examples/merak_anyer_demnas.py --demnas-dir /path/to/DEMNAS --batnas-dir /path/to/BATNAS
+
+# v0.2.0 refinement zones + breakwater constraint + wide-domain scale check:
+python examples/refinement_constraints_showcase.py
 ```
 
 The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWatch ERDDAP, local/remote SRTM15+ NetCDF, BATNAS GeoTIFF (clipped and vertically standardized), and OSM coastline ways via Overpass. Processed outputs are standardized to land GeoJSON plus north-up float32 bed-elevation GeoTIFF (metres, positive up). The Merak–Anyer DEMNAS example reads local DEMNAS tiles (or a VRT/glob) from `--demnas-dir`/`DEMNAS_DIR` and BATNAS from `--batnas-dir`/`BATNAS_DIR`. The repository commits only the small `sunda_banten` fixture (`tests/fixtures/`, ~50 KB), the fetch script, and showcase figures.
@@ -204,7 +242,7 @@ oceanmesh validate out/mesh.gr3
 oceanmesh convert out/mesh.fort.14 out/mesh.2dm
 ```
 
-`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
+`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, `[[refinements]]` zones, `[[constraints]]` breaklines, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
 
 ## Sunda Strait / Banten benchmarks
 
@@ -252,6 +290,7 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
 - Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
 - Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries.
+- Localized refinement zones (polygon/polyline `h_target` and transition buffers with global gradient limits), hard constraint preservation through relaxation/cleanup with tagged groups, and wide-domain true geodesic edge-length accuracy under stereographic scale correction (`tests/test_v02_features.py`, Rust `proptest`/unit tests, and CLI `generate` integration tests).
 - CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).
 
 Run locally:
@@ -274,7 +313,7 @@ mypy python/oceanmesh_rs
 | `crates/oceanmesh-py` | `PyO3`/NumPy bindings (`oceanmesh_rs._core`) |
 | `crates/oceanmesh-cli` | `oceanmesh` CLI (`generate`, `info`, `validate`, `convert`) |
 | `python/oceanmesh_rs` | `GeoData`, `EdgeFx`, `MeshGen`, `Mesh`, plotting, exports |
-| `examples/` | Data fetch helper + Sunda Strait, Banten, and Merak–Anyer DEMNAS/BATNAS examples |
+| `examples/` | Data fetch helper + Sunda Strait, Banten, Merak–Anyer DEMNAS/BATNAS, Colab quickstart notebook, and v0.2.0 refinement/constraint showcase |
 | `benchmarks/` | Sunda/Banten + DEMNAS topobathy benchmark runners, recorded JSON/Markdown, comparison notes, plot |
 | `docs/API.md` | API reference and CLI config schema |
 | `tests/` | Python tests, property tests, third-party reader validation, small real fixture |

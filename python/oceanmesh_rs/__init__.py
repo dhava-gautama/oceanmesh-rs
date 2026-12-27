@@ -5,18 +5,21 @@ The public API follows the four OceanMesh2D stages: :class:`GeoData` →
 """
 
 from ._core import __version__
-from .edgefx import EdgeFx
-from .geodata import GeoData
+from .edgefx import EdgeFx, RefinementZone
+from .geodata import ConstraintLine, GeoData
 from .geometry import dpoly, inpoly, limgrad
 from .meshgen import MeshGen
-from .msh import Mesh, Nodestring, ValidationReport
+from .msh import ConstraintGroup, Mesh, Nodestring, ValidationReport
 
 __all__ = [
+    "ConstraintGroup",
+    "ConstraintLine",
     "EdgeFx",
     "GeoData",
     "Mesh",
     "MeshGen",
     "Nodestring",
+    "RefinementZone",
     "ValidationReport",
     "__version__",
     "dpoly",

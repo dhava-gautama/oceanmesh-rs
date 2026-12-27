@@ -69,3 +69,8 @@ def assert_meshes_equal(a: Mesh, b: Mesh) -> None:
     for left, right in zip(a.nodestrings, b.nodestrings, strict=True):
         assert left.tag == right.tag
         assert np.array_equal(left.nodes, right.nodes)
+    assert len(a.constraint_groups) == len(b.constraint_groups)
+    for left, right in zip(a.constraint_groups, b.constraint_groups, strict=True):
+        assert left.tag == right.tag
+        assert left.closed == right.closed
+        assert np.array_equal(left.nodes, right.nodes)

@@ -24,6 +24,15 @@ class Nodestring:
         return int(len(self.nodes))
 
 
+@dataclass(frozen=True)
+class ConstraintGroup:
+    """A tagged internal hard-constraint polyline present in the mesh."""
+
+    tag: str
+    nodes: np.ndarray
+    closed: bool = False
+
+
 @dataclass
 class ValidationReport:
     valid: bool
@@ -57,6 +66,7 @@ class Mesh:
         self._elements: np.ndarray | None = None
         self._z: np.ndarray | None = None
         self._nodestrings: list[Nodestring] | None = None
+        self._constraint_groups: list[ConstraintGroup] | None = None
 
     # ------------------------------------------------------------------ arrays
     @property
@@ -95,6 +105,34 @@ class Mesh:
         return self._nodestrings
 
     @property
+    def constraint_groups(self) -> list[ConstraintGroup]:
+        if self._constraint_groups is None:
+            self._constraint_groups = [
+                ConstraintGroup(
+                    tag=str(tag),
+                    nodes=np.asarray(nodes, dtype=np.uint32),
+                    closed=bool(closed),
+                )
+                for tag, nodes, closed in self._inner.constraint_groups()
+            ]
+        return self._constraint_groups
+
+    @property
+    def constraint_edges(self) -> np.ndarray:
+        edges: list[tuple[int, int]] = []
+        for group in self.constraint_groups:
+            nodes = [int(v) for v in group.nodes]
+            for a, b in zip(nodes, nodes[1:], strict=False):
+                edges.append((min(a, b), max(a, b)))
+            if group.closed and len(nodes) > 1:
+                a, b = nodes[-1], nodes[0]
+                edges.append((min(a, b), max(a, b)))
+        if not edges:
+            return np.empty((0, 2), dtype=np.uint32)
+        unique = sorted(set(edges))
+        return np.asarray(unique, dtype=np.uint32)
+
+    @property
     def open_nodestrings(self) -> list[Nodestring]:
         return [ns for ns in self.nodestrings if ns.tag == "open"]
 
@@ -123,6 +161,7 @@ class Mesh:
         self._elements = None
         self._z = None
         self._nodestrings = None
+        self._constraint_groups = None
 
     def copy(self) -> Mesh:
         return Mesh(self._inner.copy(), geodata=self.geodata, edgefx=self.edgefx, crs=self.crs)

@@ -60,9 +60,20 @@ class MeshGen:
 
     def generate(self, *, title: str | None = None) -> Mesh:
         """Run the constrained DistMesh pipeline and return a :class:`Mesh`."""
+        scale_grid = None
+        if self.edgefx is not None:
+            scale_grid = self.edgefx._scale_grid
+        elif self.geodata._has_geographic_projection() and self.h is not None:
+            bounds = self.geodata.bounds
+            span = max(bounds[2] - bounds[0], bounds[3] - bounds[1], 1.0)
+            spacing = max(float(self.h), span / 100.0)
+            base = _core.SizeGrid.from_bounds(*bounds, spacing)
+            scale_grid = self.geodata.scale_factor_grid(base)
         inner = _core.generate_mesh(
             self.geodata.polygons_flat,
             self.geodata.open_boundaries_flat,
+            constraints=self.geodata.constraints_flat,
+            scale=scale_grid,
             size=None if self.edgefx is None else self.edgefx.grid,
             h=self.h,
             max_iter=self.max_iter,

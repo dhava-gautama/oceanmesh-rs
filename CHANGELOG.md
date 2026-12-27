@@ -2,6 +2,31 @@
 
 All notable changes to `oceanmesh-rs` are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- Localized refinement zones: `RefinementZone` and `EdgeFx(refinements=...)`
+  accept refinement polygons and polylines (NumPy arrays, Shapely geometries,
+  or GeoJSON) with per-zone `h_target` and optional transition `buffer`,
+  evaluated with `rstar` spatial indexes and blended through the gradient
+  limiter (`|∇h| <= grade`). Supported in `oceanmesh-cli generate` via
+  `[[refinements]]` config entries.
+- Hard constraint polyline (PSLG breakline) support in `GeoData` and `MeshGen`:
+  breakwaters, seawalls, jetties, and channels are resampled at local sizing,
+  inserted as `spade` CDT constraint edges, locked during relaxation, protected
+  from sliver flips/collapses during cleanup, and exposed as tagged
+  `Mesh.constraint_groups` / `Mesh.constraint_edges`. Supported in the CLI via
+  `[[constraints]]` config entries.
+- Projection scale-factor correction (`GeoData.projection_scale_factor`,
+  `GeoData.scale_factor_grid`, `EdgeFx.scale_factor`) applied by `MeshGen` so
+  projected target lengths `h * k(x, y)` produce true geodesic edge lengths
+  across wide multi-degree domains while planar domains remain at `k = 1`.
+- Runnable `examples/refinement_constraints_showcase.py` with a committed
+  diagnostic visual (`docs/images/refinement_constraints_scale_showcase.png`)
+  covering port/channel refinement, a tagged breakwater constraint, and a
+  wide-domain geodesic edge-length scale check.
+
 ## [0.1.1] - 2026-12-27
 
 ### Changed
@@ -58,5 +83,6 @@ Initial public release.
   reader validation via `xugrid`, `uxarray`, `meshio`, and strict format
   parsers), and cross-platform wheel CI.
 
+[0.2.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.2.0
 [0.1.1]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.0

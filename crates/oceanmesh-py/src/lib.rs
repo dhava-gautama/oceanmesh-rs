@@ -8,10 +8,12 @@ use oceanmesh_core::geometry::{self, MultiPolygon, Point, Polygon};
 use oceanmesh_core::gradient;
 use oceanmesh_core::io::{self, fvcom, mike21, triangle, ww3, MeshFormat};
 use oceanmesh_core::mesh::{BoundaryTag, CleanupParams, Mesh, Nodestring};
-use oceanmesh_core::mesher::{generate_mesh as core_generate_mesh, MeshGenParams};
+use oceanmesh_core::mesher::{
+    generate_mesh_with_constraints as core_generate_mesh, ConstraintPolyline, MeshGenParams,
+};
 use oceanmesh_core::sizing::{
-    channel_size, combine_min, feature_size as core_feature_size, shoreline_distance_size,
-    slope_size, wavelength_size, SizeFn, SizeGrid,
+    channel_size, combine_min, feature_size as core_feature_size, refinement_zone_size,
+    shoreline_distance_size, slope_size, wavelength_size, ScaledSize, SizeFn, SizeGrid,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -47,6 +49,21 @@ fn parse_polygons(polys: Vec<(Vec<f64>, Vec<Vec<f64>>)>) -> MultiPolygon {
 
 fn parse_polylines(lines: Vec<Vec<f64>>) -> Vec<Vec<Point>> {
     lines.iter().map(|l| parse_ring_flat(l)).collect()
+}
+
+fn parse_constraints(items: Vec<(Vec<f64>, String)>) -> PyResult<Vec<ConstraintPolyline>> {
+    items
+        .into_iter()
+        .map(|(flat, tag)| {
+            let pts = parse_ring_flat(&flat);
+            if pts.len() < 2 {
+                return Err(PyValueError::new_err(
+                    "constraint polyline needs at least 2 points",
+                ));
+            }
+            Ok(ConstraintPolyline { points: pts, tag })
+        })
+        .collect()
 }
 
 fn parse_nodestrings(items: Vec<(String, Vec<u32>)>) -> PyResult<Vec<Nodestring>> {
@@ -237,6 +254,30 @@ impl PySizeGrid {
         Ok(Self {
             inner: self.inner.blend(&other.inner, weight).map_err(to_py)?,
         })
+    }
+
+    #[pyo3(signature = (background, polygons, h_target, buffer=0.0, polylines=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn refinement_zone(
+        &self,
+        background: &PySizeGrid,
+        polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
+        h_target: f64,
+        buffer: f64,
+        polylines: Option<Vec<Vec<f64>>>,
+    ) -> PyResult<Self> {
+        let domain = parse_polygons(polygons);
+        let lines = parse_polylines(polylines.unwrap_or_default());
+        let inner = refinement_zone_size(
+            &self.inner,
+            &background.inner,
+            &domain.polygons,
+            &lines,
+            h_target,
+            buffer,
+        )
+        .map_err(to_py)?;
+        Ok(Self { inner })
     }
 
     fn combine_min(&self, others: Vec<PyRef<'_, PySizeGrid>>) -> PyResult<Self> {
@@ -531,6 +572,14 @@ impl PyMesh {
             .collect()
     }
 
+    fn constraint_groups(&self) -> Vec<(String, Vec<u32>, bool)> {
+        self.inner
+            .constraint_groups
+            .iter()
+            .map(|g| (g.tag.clone(), g.nodes.clone(), g.closed))
+            .collect()
+    }
+
     fn set_nodestrings(&mut self, nodestrings: Vec<(String, Vec<u32>)>) -> PyResult<()> {
         self.inner.nodestrings = parse_nodestrings(nodestrings)?;
         Ok(())
@@ -669,7 +718,9 @@ impl PyMesh {
     max_points=1_500_000,
     cleanup=true,
     validate_topology=true,
-    title="oceanmesh-rs unstructured mesh"
+    title="oceanmesh-rs unstructured mesh",
+    constraints=None,
+    scale=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn generate_mesh(
@@ -691,9 +742,12 @@ fn generate_mesh(
     cleanup: bool,
     validate_topology: bool,
     title: &str,
+    constraints: Option<Vec<(Vec<f64>, String)>>,
+    scale: Option<PyRef<'_, PySizeGrid>>,
 ) -> PyResult<PyMesh> {
     let domain = parse_polygons(polygons);
     let open = parse_polylines(open_boundaries);
+    let constraint_lines = parse_constraints(constraints.unwrap_or_default())?;
     let params = MeshGenParams {
         max_iter,
         seed,
@@ -712,21 +766,26 @@ fn generate_mesh(
         title: title.to_string(),
         ..MeshGenParams::default()
     };
-    let mesh = match (size, h) {
-        (Some(grid), _) => {
-            let grid_ref: &SizeGrid = &grid.inner;
-            core_generate_mesh(&domain, &open, grid_ref as &dyn SizeFn, &params).map_err(to_py)?
-        }
-        (None, Some(constant)) => {
-            let f = |_p: Point| constant;
-            core_generate_mesh(&domain, &open, &f as &dyn SizeFn, &params).map_err(to_py)?
-        }
+    let constant_fn = h.map(|constant| move |_p: Point| constant);
+    let base: &dyn SizeFn = match (&size, &constant_fn) {
+        (Some(grid), _) => &grid.inner,
+        (None, Some(f)) => f,
         (None, None) => {
             return Err(PyValueError::new_err(
                 "generate_mesh requires either a SizeGrid or a constant h",
             ))
         }
     };
+    let scaled = scale.as_ref().map(|s| ScaledSize {
+        base,
+        scale: &s.inner,
+    });
+    let effective: &dyn SizeFn = match &scaled {
+        Some(s) => s,
+        None => base,
+    };
+    let mesh =
+        core_generate_mesh(&domain, &open, &constraint_lines, effective, &params).map_err(to_py)?;
     Ok(PyMesh { inner: mesh })
 }
 

@@ -4,7 +4,9 @@ use rayon::prelude::*;
 use rstar::{RTree, RTreeObject, AABB};
 
 use crate::error::{MeshError, Result};
-use crate::geometry::{dpoly_indexed, point_segment_distance, DomainIndex, MultiPolygon, Point};
+use crate::geometry::{
+    dpoly_indexed, point_segment_distance, DomainIndex, MultiPolygon, Point, Polygon,
+};
 use crate::gradient::{limgrad_grid, limgrad_grid_field};
 
 const GRAVITY: f64 = 9.807;
@@ -361,6 +363,32 @@ where
     }
 }
 
+/// Wrapper applying a local map-projection scale factor `k(x, y)`.
+///
+/// The base size function returns true geodesic target edge lengths; the
+/// projected target length used by the mesher is `h * k(x, y)`, because a
+/// projected length `L_proj` corresponds to a true geodesic length
+/// `L_proj / k`. Grids with `k = 1` (planar domains) pass through unchanged.
+pub struct ScaledSize<'a> {
+    pub base: &'a dyn SizeFn,
+    pub scale: &'a SizeGrid,
+}
+
+impl SizeFn for ScaledSize<'_> {
+    fn size_at(&self, p: Point) -> f64 {
+        let h = self.base.size_at(p);
+        if !h.is_finite() {
+            return h;
+        }
+        let k = self.scale.interpolate(p);
+        if k.is_finite() && k > 0.0 {
+            h * k
+        } else {
+            h
+        }
+    }
+}
+
 /// Traditional shoreline-distance sizing: `h = h0 + dis * |d|`.
 pub fn shoreline_distance_size(
     grid: &SizeGrid,
@@ -652,6 +680,140 @@ pub fn channel_size(
     })
 }
 
+/// Localized refinement zone sizing for polygons and polylines.
+///
+/// Polygons receive `h_target` in their interior and blend smoothly back to
+/// `background` across a transition band of width `buffer` outside the
+/// boundary. Polylines receive `h_target` within a corridor of half-width
+/// `0.5 * h_target` around the line and blend back to `background` over
+/// `buffer` beyond the corridor. Values never exceed the background grid, so
+/// combining the result with `min_with` refines without coarsening.
+///
+/// Distances and point-location are evaluated with `rstar` spatial indexes and
+/// `DomainIndex`; the returned field is typically followed by `limit_gradient`
+/// to enforce the global `|grad h| <= grade` constraint.
+pub fn refinement_zone_size(
+    grid: &SizeGrid,
+    background: &SizeGrid,
+    polygons: &[Polygon],
+    polylines: &[Vec<Point>],
+    h_target: f64,
+    buffer: f64,
+) -> Result<SizeGrid> {
+    grid.ensure_same_grid(background)?;
+    if !(h_target > 0.0 && h_target.is_finite()) {
+        return Err(MeshError::InvalidInput(
+            "refinement h_target must be positive and finite".into(),
+        ));
+    }
+    if !(buffer >= 0.0 && buffer.is_finite()) {
+        return Err(MeshError::InvalidInput(
+            "refinement buffer must be non-negative and finite".into(),
+        ));
+    }
+    if polygons.is_empty() && polylines.iter().all(|line| line.len() < 2) {
+        return Err(MeshError::InvalidInput(
+            "refinement zone requires at least one polygon or polyline".into(),
+        ));
+    }
+    if background.values.iter().any(|v| !v.is_finite()) {
+        return Err(MeshError::InvalidInput(
+            "refinement background grid must contain only finite values".into(),
+        ));
+    }
+
+    let polygon_domain = if polygons.is_empty() {
+        None
+    } else {
+        Some(DomainIndex::new(MultiPolygon::new(polygons.to_vec())))
+    };
+    let line_segments: Vec<SegmentItem> = polylines
+        .iter()
+        .flat_map(|line| line.windows(2))
+        .filter(|w| w[0].distance_sq(w[1]) > 0.0)
+        .map(|w| SegmentItem::new(w[0], w[1]))
+        .collect();
+    let line_tree = if line_segments.is_empty() {
+        None
+    } else {
+        Some(RTree::bulk_load(line_segments))
+    };
+    let poly_segments: Vec<SegmentItem> = polygons
+        .iter()
+        .flat_map(|poly| poly.rings())
+        .flat_map(|ring| {
+            let n = ring.len();
+            (0..n).filter_map(move |i| {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                (a.distance_sq(b) > 0.0).then(|| SegmentItem::new(a, b))
+            })
+        })
+        .collect();
+    let poly_tree = if poly_segments.is_empty() {
+        None
+    } else {
+        Some(RTree::bulk_load(poly_segments))
+    };
+
+    let core_half_width = 0.5 * h_target;
+    let smoothstep = |t: f64| {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+    let nx = grid.nx();
+    let compute = |idx: usize| -> f64 {
+        let ix = idx % nx;
+        let iy = idx / nx;
+        let p = Point::new(grid.x[ix], grid.y[iy]);
+        let bg = background.values[idx];
+        let mut value = bg;
+
+        if let Some(index) = &polygon_domain {
+            let inside = index.contains_inclusive(p);
+            if inside {
+                value = value.min(h_target);
+            } else if buffer > 0.0 {
+                let dist = poly_tree
+                    .as_ref()
+                    .and_then(|tree| tree.nearest_neighbor(&[p.x, p.y]))
+                    .map_or(f64::INFINITY, |seg| point_segment_distance(p, seg.a, seg.b));
+                if dist < buffer {
+                    let weight = smoothstep(dist / buffer);
+                    value = value.min(h_target + (bg - h_target) * weight);
+                }
+            }
+        }
+
+        if let Some(tree) = &line_tree {
+            if let Some(seg) = tree.nearest_neighbor(&[p.x, p.y]) {
+                let dist = point_segment_distance(p, seg.a, seg.b);
+                if dist <= core_half_width {
+                    value = value.min(h_target);
+                } else if buffer > 0.0 {
+                    let excess = dist - core_half_width;
+                    if excess < buffer {
+                        let weight = smoothstep(excess / buffer);
+                        value = value.min(h_target + (bg - h_target) * weight);
+                    }
+                }
+            }
+        }
+        value
+    };
+    let n = grid.values.len();
+    let values: Vec<f64> = if n >= 2048 {
+        (0..n).into_par_iter().map(compute).collect()
+    } else {
+        (0..n).map(compute).collect()
+    };
+    Ok(SizeGrid {
+        x: grid.x.clone(),
+        y: grid.y.clone(),
+        values,
+    })
+}
+
 pub fn combine_min(grids: &[&SizeGrid]) -> Result<SizeGrid> {
     let Some(first) = grids.first() else {
         return Err(MeshError::InvalidInput(
@@ -858,6 +1020,71 @@ mod tests {
         let sizes = slope_size(&grid, &elev, 30.0, 0).unwrap();
         let expected = (2.0 * std::f64::consts::PI / 30.0) * 100.0 / (0.1 + f64::EPSILON);
         assert!((sizes.values[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn refinement_zone_polygon_and_polyline_targets_with_gradient_limit() {
+        let grid = SizeGrid::from_bounds(0.0, 0.0, 4_000.0, 4_000.0, 50.0).unwrap();
+        let background = grid.constant_like(500.0);
+        let polygon = Polygon::new(square(1_000.0, 1_000.0, 1_200.0), vec![]);
+        let line = vec![
+            Point::new(3_000.0, 500.0),
+            Point::new(3_000.0, 2_500.0),
+            Point::new(3_600.0, 3_100.0),
+        ];
+        let mut refined = refinement_zone_size(
+            &grid,
+            &background,
+            std::slice::from_ref(&polygon),
+            std::slice::from_ref(&line),
+            100.0,
+            400.0,
+        )
+        .unwrap();
+        refined.limit_gradient(0.2, 200_000).unwrap();
+        // Interior and corridor nodes meet the target length.
+        assert!((refined.interpolate(Point::new(1_600.0, 1_600.0)) - 100.0).abs() < 1e-6);
+        assert!((refined.interpolate(Point::new(3_000.0, 1_500.0)) - 100.0).abs() < 1e-6);
+        // Far-field background is unchanged.
+        assert!((refined.interpolate(Point::new(200.0, 3_800.0)) - 500.0).abs() < 1e-6);
+        // Global gradient limit holds on every adjacent grid edge.
+        for iy in 0..refined.ny() {
+            for ix in 0..refined.nx() {
+                let idx = iy * refined.nx() + ix;
+                if ix + 1 < refined.nx() {
+                    let d = refined.x[ix + 1] - refined.x[ix];
+                    assert!(
+                        (refined.values[idx + 1] - refined.values[idx]).abs() <= 0.2 * d + 1e-8
+                    );
+                }
+                if iy + 1 < refined.ny() {
+                    let d = refined.y[iy + 1] - refined.y[iy];
+                    assert!(
+                        (refined.values[idx + refined.nx()] - refined.values[idx]).abs()
+                            <= 0.2 * d + 1e-8
+                    );
+                }
+            }
+        }
+        assert!(refinement_zone_size(&grid, &background, &[], &[], 100.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn scaled_size_divides_by_local_projection_scale() {
+        let grid = SizeGrid::from_bounds(0.0, 0.0, 1_000.0, 1_000.0, 500.0).unwrap();
+        let scale = grid.constant_like(1.25);
+        let base = |_p: Point| 500.0;
+        let scaled = ScaledSize {
+            base: &base,
+            scale: &scale,
+        };
+        assert!((scaled.size_at(Point::new(250.0, 250.0)) - 625.0).abs() < 1e-9);
+        let ones = grid.constant_like(1.0);
+        let unscaled = ScaledSize {
+            base: &base,
+            scale: &ones,
+        };
+        assert!((unscaled.size_at(Point::new(250.0, 250.0)) - 500.0).abs() < 1e-9);
     }
 
     #[test]

@@ -23,13 +23,15 @@ pub use geometry::{
 pub use gradient::{limgrad_graph, limgrad_grid, limgrad_grid_field};
 pub use io::{read_mesh, write_mesh, MeshFormat};
 pub use mesh::{
-    BathymetrySmoothingReport, BoundaryTag, CleanupParams, CleanupReport, Mesh, Nodestring,
-    QualityReport, ValidationReport,
+    BathymetrySmoothingReport, BoundaryTag, CleanupParams, CleanupReport, ConstraintGroup, Mesh,
+    Nodestring, QualityReport, ValidationReport,
 };
-pub use mesher::{generate_mesh, MeshGen, MeshGenParams};
+pub use mesher::{
+    generate_mesh, generate_mesh_with_constraints, ConstraintPolyline, MeshGen, MeshGenParams,
+};
 pub use sizing::{
-    channel_size, combine_min, feature_size, shoreline_distance_size, slope_size, wavelength_size,
-    SizeFn, SizeGrid,
+    channel_size, combine_min, feature_size, refinement_zone_size, shoreline_distance_size,
+    slope_size, wavelength_size, ScaledSize, SizeFn, SizeGrid,
 };
 
 #[cfg(test)]

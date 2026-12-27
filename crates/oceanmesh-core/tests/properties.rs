@@ -1,11 +1,15 @@
 //! Property-based invariant tests for geometry, gradient limiting, meshing,
 //! topology, and lossless native I/O.
 
+use std::collections::BTreeSet;
+
 use oceanmesh_core::geometry::{inpoly, DomainIndex, MultiPolygon, Point, Polygon};
 use oceanmesh_core::gradient::limgrad_grid;
 use oceanmesh_core::io::{fort14, gr3, twodm};
-use oceanmesh_core::mesher::{generate_mesh, MeshGenParams};
-use oceanmesh_core::sizing::{shoreline_distance_size, SizeGrid};
+use oceanmesh_core::mesher::{
+    generate_mesh, generate_mesh_with_constraints, ConstraintPolyline, MeshGenParams,
+};
+use oceanmesh_core::sizing::{refinement_zone_size, shoreline_distance_size, SizeGrid};
 use oceanmesh_core::Mesh;
 use proptest::prelude::*;
 
@@ -225,5 +229,121 @@ proptest! {
         let report2 = again.smooth_bathymetry(0.25, 2000).unwrap();
         prop_assert_eq!(&again.z, &mesh.z);
         prop_assert_eq!(report2, report);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(5))]
+
+    #[test]
+    fn refinement_zones_meet_targets_and_gradient_limit(
+        h_target in 40.0f64..100.0,
+        buffer in 0.0f64..200.0,
+        grade in 0.05f64..0.3,
+    ) {
+        let grid = SizeGrid::from_bounds(0.0, 0.0, 3_000.0, 3_000.0, 50.0).unwrap();
+        let background = grid.constant_like(450.0);
+        let poly = Polygon::new(square(1_000.0, 1_000.0, 800.0), vec![]);
+        let line = vec![Point::new(2_400.0, 500.0), Point::new(2_400.0, 2_500.0)];
+        let mut refined = refinement_zone_size(
+            &grid,
+            &background,
+            std::slice::from_ref(&poly),
+            std::slice::from_ref(&line),
+            h_target,
+            buffer,
+        )
+        .unwrap();
+        refined.limit_gradient(grade, 1_000_000).unwrap();
+        prop_assert!((refined.interpolate(Point::new(1_400.0, 1_400.0)) - h_target).abs() < 1e-6);
+        prop_assert!((refined.interpolate(Point::new(2_400.0, 1_500.0)) - h_target).abs() < 1e-6);
+        prop_assert!(refined.values.iter().all(|&v| v <= 450.0 + 1e-9));
+        let nx = refined.nx();
+        let ny = refined.ny();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let idx = iy * nx + ix;
+                if ix + 1 < nx {
+                    let d = refined.x[ix + 1] - refined.x[ix];
+                    prop_assert!(
+                        (refined.values[idx + 1] - refined.values[idx]).abs()
+                            <= grade * d + 1e-8
+                    );
+                }
+                if iy + 1 < ny {
+                    let d = refined.y[iy + 1] - refined.y[iy];
+                    prop_assert!(
+                        (refined.values[idx + nx] - refined.values[idx]).abs()
+                            <= grade * d + 1e-8
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constraint_segments_are_preserved_and_deterministic(
+        size in 8_000.0f64..12_000.0,
+        seed in 0u64..100_000,
+        fill in 0.9f64..1.15,
+        y_frac in 0.3f64..0.7,
+    ) {
+        let domain = MultiPolygon::new(vec![Polygon::new(square(0.0, 0.0, size), vec![])]);
+        let h0 = size / 10.0;
+        let y = size * y_frac;
+        let line = ConstraintPolyline::new(
+            vec![
+                Point::new(0.2 * size, y),
+                Point::new(0.5 * size, y),
+                Point::new(0.8 * size, y),
+            ],
+            "prop",
+        );
+        let params = MeshGenParams {
+            max_iter: 10,
+            seed,
+            fill_factor: fill,
+            max_points: 200_000,
+            ..MeshGenParams::default()
+        };
+        let size_fn = |_p: Point| h0;
+        let mesh = generate_mesh_with_constraints(
+            &domain,
+            &[],
+            std::slice::from_ref(&line),
+            &size_fn,
+            &params,
+        )
+        .unwrap();
+        prop_assert!(mesh.signed_areas().iter().all(|&a| a > 0.0));
+        let report = mesh.validate();
+        prop_assert!(report.is_valid(), "{:?}", report.errors);
+        prop_assert_eq!(mesh.constraint_groups.len(), 1);
+        prop_assert_eq!(mesh.constraint_groups[0].tag.as_str(), "prop");
+        for &v in &mesh.constraint_groups[0].nodes {
+            prop_assert!((mesh.nodes[v as usize].y - y).abs() < 1e-9);
+        }
+        let edges: BTreeSet<(u32, u32)> = mesh
+            .elements
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        let constraint_edges = mesh.constraint_edges();
+        prop_assert!(!constraint_edges.is_empty());
+        for edge in &constraint_edges {
+            prop_assert!(edges.contains(edge), "missing constraint edge {edge:?}");
+        }
+        let again = generate_mesh_with_constraints(
+            &domain,
+            &[],
+            std::slice::from_ref(&line),
+            &size_fn,
+            &params,
+        )
+        .unwrap();
+        prop_assert_eq!(&mesh.nodes, &again.nodes);
+        prop_assert_eq!(&mesh.elements, &again.elements);
+        prop_assert_eq!(&mesh.constraint_groups, &again.constraint_groups);
     }
 }

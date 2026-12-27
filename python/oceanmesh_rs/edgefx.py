@@ -2,12 +2,175 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from . import _core
-from .geodata import GeoData, _normalize_planar_polygons
+from .geodata import GeoData, _as_ring, _normalize_planar_polygons, _polygon_specs_from_shapely
+
+
+@dataclass(frozen=True)
+class RefinementZone:
+    """Localized edge-length refinement for a polygon or polyline.
+
+    ``geometry`` may be a Shapely geometry, a GeoJSON geometry/feature
+    (dict or string), or a NumPy coordinate array. For raw arrays, use
+    ``kind="polygon"`` or ``kind="polyline"`` (closed rings are detected as
+    polygons automatically). ``buffer`` is the transition distance outside the
+    polygon boundary or polyline corridor (half-width ``0.5 * h_target``).
+    ``tag`` is optional metadata for diagnostics.
+    """
+
+    geometry: Any
+    h_target: float
+    buffer: float = 0.0
+    kind: str | None = None
+    tag: str | None = None
+
+    def __post_init__(self) -> None:
+        h = float(self.h_target)
+        b = float(self.buffer)
+        if not np.isfinite(h) or h <= 0.0:
+            raise ValueError("refinement h_target must be positive and finite")
+        if not np.isfinite(b) or b < 0.0:
+            raise ValueError("refinement buffer must be non-negative and finite")
+        if self.kind not in (None, "polygon", "polyline"):
+            raise ValueError("refinement kind must be 'polygon', 'polyline', or None")
+
+
+def _as_polyline(arr: Any) -> np.ndarray:
+    pts = np.asarray(arr, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] < 2:
+        raise ValueError("refinement polyline must have shape (n, 2+)")
+    pts = np.ascontiguousarray(pts[:, :2])
+    if not np.isfinite(pts).all():
+        raise ValueError("refinement polyline contains non-finite coordinates")
+    keep = [0]
+    for i in range(1, len(pts)):
+        if not np.allclose(pts[i], pts[keep[-1]]):
+            keep.append(i)
+    out = np.ascontiguousarray(pts[keep])
+    if len(out) < 2:
+        raise ValueError("refinement polyline needs at least 2 distinct points")
+    return out
+
+
+def _split_refinement_geometry(
+    geometry: Any, kind: str | None
+) -> tuple[list[tuple[np.ndarray, list[np.ndarray]]], list[np.ndarray]]:
+    if isinstance(geometry, (str, bytes)):
+        try:
+            decoded = json.loads(geometry)
+        except json.JSONDecodeError as exc:
+            raise ValueError("refinement GeoJSON string is invalid") from exc
+        return _split_refinement_geometry(decoded, kind)
+    if isinstance(geometry, dict):
+        gtype = str(geometry.get("type", ""))
+        if gtype == "FeatureCollection":
+            polys: list[tuple[np.ndarray, list[np.ndarray]]] = []
+            lines: list[np.ndarray] = []
+            for feature in geometry.get("features", []):
+                part_polys, part_lines = _split_refinement_geometry(feature, kind)
+                polys.extend(part_polys)
+                lines.extend(part_lines)
+            return polys, lines
+        if gtype == "Feature":
+            return _split_refinement_geometry(geometry.get("geometry"), kind)
+        try:
+            from shapely.geometry import shape
+        except ImportError as exc:  # pragma: no cover - exercised via extras install
+            raise ImportError("GeoJSON refinement zones require the 'geo' extra (shapely)") from exc
+        return _split_refinement_geometry(shape(geometry), kind)
+    if hasattr(geometry, "geom_type"):
+        gtype = str(geometry.geom_type)
+        if getattr(geometry, "is_empty", False):
+            return [], []
+        if gtype in ("Polygon", "MultiPolygon"):
+            if kind == "polyline":
+                raise ValueError("polygon refinement geometry cannot use kind='polyline'")
+            return _polygon_specs_from_shapely(geometry), []
+        if gtype in ("LineString", "LinearRing"):
+            if kind == "polygon":
+                raise ValueError("line refinement geometry cannot use kind='polygon'")
+            return [], [_as_polyline(np.asarray(geometry.coords))]
+        if gtype == "MultiLineString":
+            if kind == "polygon":
+                raise ValueError("line refinement geometry cannot use kind='polygon'")
+            return [], [_as_polyline(np.asarray(part.coords)) for part in geometry.geoms]
+        if gtype == "GeometryCollection":
+            polys = []
+            lines = []
+            for part in geometry.geoms:
+                part_polys, part_lines = _split_refinement_geometry(part, kind)
+                polys.extend(part_polys)
+                lines.extend(part_lines)
+            return polys, lines
+        raise ValueError(f"unsupported refinement geometry type '{gtype}'")
+    arr = np.asarray(geometry, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 2:
+        raise ValueError("refinement geometry must be a Shapely/GeoJSON object or (n, 2) array")
+    arr = np.ascontiguousarray(arr[:, :2])
+    if not np.isfinite(arr).all():
+        raise ValueError("refinement geometry contains non-finite coordinates")
+    resolved_kind = kind
+    if resolved_kind is None:
+        resolved_kind = "polygon" if len(arr) >= 4 and np.allclose(arr[0], arr[-1]) else "polyline"
+    if resolved_kind == "polygon":
+        return [(_as_ring(arr), [])], []
+    if resolved_kind == "polyline":
+        return [], [_as_polyline(arr)]
+    raise ValueError("refinement kind must be 'polygon' or 'polyline'")
+
+
+def _normalize_refinements(refinements: Any | None) -> list[dict[str, Any]]:
+    if refinements is None:
+        return []
+    if isinstance(refinements, (RefinementZone, dict)):
+        items = [refinements]
+    else:
+        try:
+            items = list(refinements)
+        except TypeError as exc:
+            raise TypeError(
+                "refinements must be a RefinementZone, dict, or iterable of them"
+            ) from exc
+    normalized: list[dict[str, Any]] = []
+    allowed = {"geometry", "h_target", "buffer", "kind", "tag"}
+    for item in items:
+        if isinstance(item, RefinementZone):
+            zone = item
+        elif isinstance(item, dict):
+            extra = set(item) - allowed
+            if extra:
+                raise ValueError(f"unknown refinement keys: {sorted(extra)}")
+            if "geometry" not in item or "h_target" not in item:
+                raise ValueError("refinement dict requires 'geometry' and 'h_target'")
+            zone = RefinementZone(
+                geometry=item["geometry"],
+                h_target=float(item["h_target"]),
+                buffer=float(item.get("buffer", 0.0)),
+                kind=item.get("kind"),
+                tag=item.get("tag"),
+            )
+        else:
+            raise TypeError(f"unsupported refinement specification: {type(item)!r}")
+        polygons, polylines = _split_refinement_geometry(zone.geometry, zone.kind)
+        if not polygons and not polylines:
+            raise ValueError("refinement geometry is empty")
+        normalized.append(
+            {
+                "zone": zone,
+                "polygons": [
+                    (ext.ravel().tolist(), [hole.ravel().tolist() for hole in holes])
+                    for ext, holes in polygons
+                ],
+                "polylines": [line.ravel().tolist() for line in polylines],
+            }
+        )
+    return normalized
 
 
 class EdgeFx:
@@ -57,6 +220,7 @@ class EdgeFx:
         channels: list[Any] | None = None,
         feature_grade: float | None = None,
         sanitize_fill: float | None = None,
+        refinements: Any | None = None,
     ) -> None:
         if not np.isfinite(h0) or h0 <= 0.0:
             raise ValueError("h0 must be positive and finite")
@@ -78,6 +242,8 @@ class EdgeFx:
         self.grade = float(grade)
         self.spacing = spacing
         self.period = period
+        refinement_items = _normalize_refinements(refinements)
+        self.refinements = [item["zone"] for item in refinement_items]
         self._components: dict[str, _core.SizeGrid] = {}
         self._base_grid = _core.SizeGrid.from_bounds(*geodata.bounds, spacing)
 
@@ -143,6 +309,27 @@ class EdgeFx:
         _, grid_max, _ = grid.stats()
         upper = self.max_el if self.max_el is not None else max(self.h0, float(grid_max))
         grid.clamp_bounds(self.h0, max(upper, self.h0))
+        if refinement_items:
+            refine_grids = []
+            effective_min = self.h0
+            for item in refinement_items:
+                zone: RefinementZone = item["zone"]
+                refine_grids.append(
+                    self._base_grid.refinement_zone(
+                        background=grid,
+                        polygons=item["polygons"],
+                        h_target=float(zone.h_target),
+                        buffer=float(zone.buffer),
+                        polylines=item["polylines"],
+                    )
+                )
+                effective_min = min(effective_min, float(zone.h_target))
+            refine = refine_grids[0].copy()
+            for rgrid in refine_grids[1:]:
+                refine = refine.min_with(rgrid)
+            self._components["refine"] = refine
+            grid = grid.min_with(refine)
+            grid.clamp_bounds(effective_min, max(upper, self.h0))
         self._max_iter = int(max_iter)
         self.gradient_iterations = int(grid.limit_gradient(self.grade, self._max_iter))
 
@@ -151,6 +338,7 @@ class EdgeFx:
             grid.limit_cfl(self._elev_grid, float(dt), float(min_cr), float(max_cr))
 
         self._grid = grid
+        self._scale_grid = self.geodata.scale_factor_grid(self._base_grid)
         self.dt = None if dt is None else float(dt)
         self.min_cr = float(min_cr)
         self.max_cr = float(max_cr)
@@ -169,6 +357,7 @@ class EdgeFx:
             "dt": dt,
             "min_cr": min_cr,
             "max_cr": max_cr,
+            "refinements": len(refinement_items),
         }
         self._values_cache: np.ndarray | None = None
 
@@ -200,6 +389,19 @@ class EdgeFx:
                 self.ny, self.nx
             )
         return self._values_cache
+
+    @property
+    def scale_factor_values(self) -> np.ndarray:
+        """Local projection scale factor ``k`` on the sizing grid (1 for planar)."""
+        return np.asarray(self._scale_grid.values(), dtype=np.float64).reshape(self.ny, self.nx)
+
+    def scale_factor(self, points: Any) -> Any:
+        """Sample the local projection scale factor ``k(x, y)`` at metric points."""
+        pts = np.asarray(points, dtype=np.float64)
+        single = pts.ndim == 1
+        flat = pts.reshape(-1, 2)
+        vals = np.asarray(self._scale_grid.interpolate(flat[:, 0], flat[:, 1]), dtype=np.float64)
+        return float(vals[0]) if single else vals
 
     @property
     def elevation(self) -> np.ndarray | None:

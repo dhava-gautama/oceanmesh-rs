@@ -7,6 +7,8 @@ numerics run in the Rust extension on a local metric projection.
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -22,6 +24,120 @@ from .rasters import (
 
 PolygonSpec = tuple[np.ndarray, list[np.ndarray]]
 Bounds = tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class ConstraintLine:
+    """A polyline hard-constraint (breakline) with an optional group tag."""
+
+    points: np.ndarray
+    tag: str = "constraint"
+
+
+def _as_constraint_line(coords: Any) -> np.ndarray:
+    pts = np.asarray(coords, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] < 2:
+        raise ValueError("constraint polyline must have shape (n, 2+)")
+    pts = np.ascontiguousarray(pts[:, :2])
+    if not np.isfinite(pts).all():
+        raise ValueError("constraint polyline contains non-finite coordinates")
+    keep = [0]
+    for i in range(1, len(pts)):
+        if not np.allclose(pts[i], pts[keep[-1]]):
+            keep.append(i)
+    out = np.ascontiguousarray(pts[keep])
+    if len(out) < 2:
+        raise ValueError("constraint polyline needs at least 2 distinct points")
+    return out
+
+
+def _geojson_constraint_lines(obj: Any) -> list[np.ndarray]:
+    if isinstance(obj, (str, bytes)):
+        try:
+            return _geojson_constraint_lines(json.loads(obj))
+        except json.JSONDecodeError as exc:
+            raise ValueError("constraint GeoJSON string is invalid") from exc
+    if isinstance(obj, dict):
+        gtype = str(obj.get("type", ""))
+        if gtype == "FeatureCollection":
+            lines: list[np.ndarray] = []
+            for feature in obj.get("features", []):
+                lines.extend(_geojson_constraint_lines(feature))
+            return lines
+        if gtype == "Feature":
+            return _geojson_constraint_lines(obj.get("geometry"))
+        if gtype == "LineString":
+            return [_as_constraint_line(obj.get("coordinates"))]
+        if gtype == "MultiLineString":
+            return [_as_constraint_line(part) for part in obj.get("coordinates", [])]
+        if gtype == "GeometryCollection":
+            lines = []
+            for geom in obj.get("geometries", []):
+                lines.extend(_geojson_constraint_lines(geom))
+            return lines
+        raise ValueError(f"unsupported constraint GeoJSON type '{gtype}'")
+    if hasattr(obj, "geom_type"):
+        gtype = str(obj.geom_type)
+        if getattr(obj, "is_empty", False):
+            return []
+        if gtype in ("LineString", "LinearRing"):
+            return [_as_constraint_line(np.asarray(obj.coords))]
+        if gtype == "MultiLineString":
+            return [_as_constraint_line(np.asarray(part.coords)) for part in obj.geoms]
+        if gtype == "GeometryCollection":
+            lines = []
+            for part in obj.geoms:
+                lines.extend(_geojson_constraint_lines(part))
+            return lines
+        raise ValueError(f"unsupported constraint geometry type '{gtype}'")
+    return [_as_constraint_line(obj)]
+
+
+def _normalize_constraint_item(item: Any) -> list[tuple[np.ndarray, str]]:
+    if isinstance(item, ConstraintLine):
+        return [(_as_constraint_line(item.points), str(item.tag))]
+    if isinstance(item, dict):
+        if "geometry" in item:
+            tag = item.get("tag", item.get("group", "constraint"))
+            return [(line, str(tag)) for line in _geojson_constraint_lines(item["geometry"])]
+        return [(line, "constraint") for line in _geojson_constraint_lines(item)]
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], str):
+        return [(line, item[1]) for line in _geojson_constraint_lines(item[0])]
+    return [(line, "constraint") for line in _geojson_constraint_lines(item)]
+
+
+def _normalize_constraints(constraints: Any | None) -> list[tuple[np.ndarray, str]]:
+    if constraints is None:
+        return []
+    if (
+        isinstance(constraints, (ConstraintLine, np.ndarray, str))
+        or hasattr(constraints, "geom_type")
+        or isinstance(constraints, dict)
+    ):
+        items = [constraints]
+    elif isinstance(constraints, (list, tuple)):
+        if len(constraints) == 0:
+            return []
+
+        def _is_point(value: Any) -> bool:
+            return (
+                isinstance(value, (list, tuple, np.ndarray))
+                and len(value) == 2
+                and all(
+                    isinstance(v, (int, float, np.number)) and not isinstance(v, bool)
+                    for v in value
+                )
+            )
+
+        items = [constraints] if all(_is_point(v) for v in constraints) else list(constraints)
+    else:
+        items = list(constraints)
+    out: list[tuple[np.ndarray, str]] = []
+    for item in items:
+        out.extend(_normalize_constraint_item(item))
+    if not out:
+        raise ValueError("constraints produced no polyline geometry")
+    return out
 
 
 def _as_ring(coords: Any) -> np.ndarray:
@@ -209,6 +325,7 @@ class GeoData:
         elevation_pixel_centers: bool = True,
         contour_level: float | None = None,
         raster_resolution_deg: float | None = None,
+        constraints_m: list[tuple[np.ndarray, str]] | None = None,
     ) -> None:
         if not polygons_m:
             raise ValueError("water domain requires at least one polygon")
@@ -226,6 +343,13 @@ class GeoData:
         self._to_lonlat = to_lonlat
         self.contour_level = contour_level
         self.raster_resolution_deg = raster_resolution_deg
+        self.constraints_m: list[tuple[np.ndarray, str]] = []
+        for item in constraints_m or []:
+            if isinstance(item, ConstraintLine):
+                line, tag = item.points, item.tag
+            else:
+                line, tag = item[0], item[1]
+            self.constraints_m.append((_as_constraint_line(line), str(tag or "constraint")))
 
     @property
     def bounds(self) -> Bounds:
@@ -254,6 +378,14 @@ class GeoData:
     def open_boundaries_flat(self) -> list[list[float]]:
         return [line.ravel().tolist() for line in self.open_boundaries_m]
 
+    @property
+    def constraints(self) -> list[ConstraintLine]:
+        return [ConstraintLine(points=line.copy(), tag=tag) for line, tag in self.constraints_m]
+
+    @property
+    def constraints_flat(self) -> list[tuple[list[float], str]]:
+        return [(line.ravel().tolist(), tag) for line, tag in self.constraints_m]
+
     def to_metric(self, points_lonlat: Any) -> np.ndarray:
         pts = np.asarray(points_lonlat, dtype=np.float64)
         if self._to_metric is None:
@@ -281,6 +413,57 @@ class GeoData:
             return np.array([[x, y]], dtype=np.float64)
         x, y = self._to_lonlat.transform(flat[:, 0], flat[:, 1])
         return np.column_stack([x, y])
+
+    def _has_geographic_projection(self) -> bool:
+        return self._to_lonlat is not None and self.bbox_lonlat is not None
+
+    def projection_scale_factor(self, points_m: Any) -> Any:
+        """Local projection scale factor ``k = projected_length / geodesic_length``.
+
+        For geographic/projected domains (built with :meth:`from_files`), this
+        evaluates the ellipsoidal map scale using ``pyproj.Geod`` finite
+        differences on the inverse projection. Planar domains without a
+        geographic CRS return ``1.0``.
+        """
+        pts = np.asarray(points_m, dtype=np.float64)
+        single = pts.ndim == 1
+        flat = pts.reshape(-1, 2)
+        if not self._has_geographic_projection():
+            vals = np.ones(len(flat), dtype=np.float64)
+        else:
+            try:
+                from pyproj import Geod
+            except ImportError as exc:  # pragma: no cover
+                raise ImportError(
+                    "pyproj is required for projection_scale_factor(); install oceanmesh-rs[geo]"
+                ) from exc
+            eps = 10.0  # metres; scale factor varies slowly over a 20 m stencil
+            geod = Geod(ellps="WGS84")
+            xs = flat[:, 0]
+            ys = flat[:, 1]
+            lon_m, lat_m = self._to_lonlat.transform(xs - eps, ys)
+            lon_p, lat_p = self._to_lonlat.transform(xs + eps, ys)
+            _, _, dx = geod.inv(lon_m, lat_m, lon_p, lat_p)
+            lon_m, lat_m = self._to_lonlat.transform(xs, ys - eps)
+            lon_p, lat_p = self._to_lonlat.transform(xs, ys + eps)
+            _, _, dy = geod.inv(lon_m, lat_m, lon_p, lat_p)
+            kx = (2.0 * eps) / np.maximum(np.abs(np.asarray(dx, dtype=np.float64)), 1e-12)
+            ky = (2.0 * eps) / np.maximum(np.abs(np.asarray(dy, dtype=np.float64)), 1e-12)
+            vals = np.sqrt(kx * ky)
+            vals = np.where(np.isfinite(vals) & (vals > 0.0), vals, 1.0)
+        return float(vals[0]) if single else vals
+
+    def scale_factor_grid(self, grid: _core.SizeGrid) -> _core.SizeGrid:
+        """Return a ``SizeGrid`` of local projection scale factors on ``grid``."""
+        xs = np.asarray(grid.x(), dtype=np.float64)
+        ys = np.asarray(grid.y(), dtype=np.float64)
+        if not self._has_geographic_projection():
+            values = np.ones(len(xs) * len(ys), dtype=np.float64)
+        else:
+            xx, yy = np.meshgrid(xs, ys)
+            pts = np.column_stack([xx.ravel(), yy.ravel()])
+            values = np.asarray(self.projection_scale_factor(pts), dtype=np.float64).reshape(-1)
+        return _core.SizeGrid(xs.tolist(), ys.tolist(), values.tolist())
 
     def sample_elevation(self, points_m: Any, fill: float = np.nan) -> np.ndarray:
         """Sample bed elevation (positive up, metres) at projected points."""
@@ -321,12 +504,14 @@ class GeoData:
         elevation_bounds: Bounds | None = None,
         depth_positive_down: bool = False,
         projection: str | None = None,
+        constraints: Any | None = None,
     ) -> GeoData:
         """Create a planar (metre-coordinate) domain for tests and local studies."""
         specs = _normalize_planar_polygons(polygons)
         lines = [
             np.asarray(line, dtype=np.float64).reshape(-1, 2) for line in (open_boundaries or [])
         ]
+        constraint_lines = _normalize_constraints(constraints)
         elev = None if elevation is None else np.asarray(elevation, dtype=np.float64)
         if elev is not None and depth_positive_down:
             elev = -elev
@@ -340,6 +525,7 @@ class GeoData:
             elevation=elev,
             elevation_bounds=bounds,
             elevation_pixel_centers=False,
+            constraints_m=constraint_lines,
         )
 
     @classmethod
@@ -365,6 +551,7 @@ class GeoData:
         blend_half_width: float = 2.0,
         contour_min_area: float = 0.0,
         open_boundaries: list[Any] | None = None,
+        constraints: Any | None = None,
         projection: str | None = None,
         depth_positive_down: bool = False,
         simplify_tolerance: float = 0.0,
@@ -413,6 +600,10 @@ class GeoData:
         open_boundaries:
             Optional explicit open-boundary polylines in lon/lat. By default,
             water-domain segments lying on the bounding-box edges are used.
+        constraints:
+            Optional internal hard-constraint polylines in lon/lat (NumPy
+            arrays, Shapely LineStrings, GeoJSON, or dicts/ConstraintLine with
+            an optional ``tag``/``group``).
         projection:
             Optional pyproj CRS string. Defaults to a local stereographic CRS
             centred on ``bbox``.
@@ -430,6 +621,7 @@ class GeoData:
         lon_min, lat_min, lon_max, lat_max = (float(v) for v in bbox)
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("bbox must be (lon_min, lat_min, lon_max, lat_max)")
+        constraint_lonlat = _normalize_constraints(constraints)
         bbox_poly = box(lon_min, lat_min, lon_max, lat_max)
         bbox_f = (lon_min, lat_min, lon_max, lat_max)
 
@@ -581,6 +773,10 @@ class GeoData:
                     if len(coords) >= 2:
                         lines_m.append(transform_ring(coords))
 
+        constraints_m: list[tuple[np.ndarray, str]] = []
+        for line, tag in constraint_lonlat:
+            constraints_m.append((transform_ring(line), tag))
+
         elevation = None if mosaic is None else mosaic.values
         elevation_bounds = None if mosaic is None else mosaic.bounds
         return cls(
@@ -594,4 +790,5 @@ class GeoData:
             to_lonlat=to_lonlat,
             contour_level=contour_level,
             raster_resolution_deg=grid_resolution,
+            constraints_m=constraints_m,
         )

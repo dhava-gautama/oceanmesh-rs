@@ -337,3 +337,92 @@ fn convert_and_generate_new_ascii_model_formats() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+const FEATURE_TOML_CONFIG: &str = r#"
+name = "features"
+title = "CLI refinement and constraint regression"
+h0 = 800.0
+max_el = 2000.0
+grade = 0.2
+seed = 3
+max_iter = 8
+max_points = 60000
+constant_elevation = -40.0
+formats = ["fort14", "gr3"]
+open_boundaries = [ [ [0.0, 0.0], [10000.0, 0.0] ] ]
+
+[[polygons]]
+exterior = [ [0.0, 0.0], [10000.0, 0.0], [10000.0, 8000.0], [0.0, 8000.0] ]
+holes = []
+
+[[refinements]]
+h_target = 220.0
+buffer = 400.0
+polylines = [ [ [3000.0, 1000.0], [3000.0, 7000.0] ] ]
+
+[[refinements]]
+h_target = 180.0
+buffer = 300.0
+polygons = [ { exterior = [ [6000.0, 3000.0], [8000.0, 3000.0], [8000.0, 5000.0], [6000.0, 5000.0] ], holes = [] } ]
+
+[[constraints]]
+tag = "breakwater"
+points = [ [1500.0, 6500.0], [4500.0, 6500.0] ]
+"#;
+
+#[test]
+fn generate_supports_refinement_zones_and_constraint_polylines() {
+    let root = test_dir("generate_features");
+    let config = root.join("features.toml");
+    fs::write(&config, FEATURE_TOML_CONFIG).unwrap();
+    for dir_name in ["out_a", "out_b"] {
+        let out = root.join(dir_name);
+        let output = run(&[
+            "generate",
+            config.to_str().unwrap(),
+            "--out-dir",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("generated"), "{stdout}");
+        assert!(out.join("features.fort.14").exists());
+        assert!(out.join("features.gr3").exists());
+    }
+    let out_a = root.join("out_a");
+    let out_b = root.join("out_b");
+    assert_eq!(
+        fs::read(out_a.join("features.fort.14")).unwrap(),
+        fs::read(out_b.join("features.fort.14")).unwrap()
+    );
+    let mesh = read_mesh(&out_a.join("features.fort.14"), Some(MeshFormat::Fort14)).unwrap();
+    let report = mesh.validate();
+    assert!(report.is_valid(), "{:?}", report.errors);
+    assert!(mesh.n_elements() > 50);
+    // The breakwater must appear as a connected chain of mesh edges along y=6500.
+    let on_line: Vec<u32> = (0..mesh.nodes.len())
+        .filter(|&i| (mesh.nodes[i].y - 6500.0).abs() < 1e-6)
+        .map(|i| i as u32)
+        .collect();
+    assert!(on_line.len() >= 4, "breakwater nodes: {on_line:?}");
+    let line_edges = mesh
+        .elements
+        .iter()
+        .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+        .filter(|&(a, b)| {
+            (mesh.nodes[a as usize].y - 6500.0).abs() < 1e-6
+                && (mesh.nodes[b as usize].y - 6500.0).abs() < 1e-6
+        })
+        .count();
+    assert!(
+        line_edges >= 3,
+        "expected breakwater edge chain, got {line_edges}"
+    );
+    let q = mesh.quality(None);
+    assert!(q.min_angle_deg > 8.0, "min angle {}", q.min_angle_deg);
+    let _ = fs::remove_dir_all(&root);
+}

@@ -17,7 +17,7 @@ use crate::geometry::{
     point_segment_distance, ring_area, segments_intersect, signed_area, DomainIndex, MultiPolygon,
     Point, Polygon,
 };
-use crate::mesh::{CleanupParams, Mesh};
+use crate::mesh::{CleanupParams, ConstraintGroup, Mesh};
 use crate::sizing::SizeFn;
 
 /// Parameters controlling mesh generation.
@@ -80,6 +80,22 @@ impl Default for MeshGenParams {
     }
 }
 
+/// Internal hard-constraint polyline (breakwater, seawall, channel, etc.).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstraintPolyline {
+    pub points: Vec<Point>,
+    pub tag: String,
+}
+
+impl ConstraintPolyline {
+    pub fn new(points: Vec<Point>, tag: impl Into<String>) -> Self {
+        Self {
+            points,
+            tag: tag.into(),
+        }
+    }
+}
+
 /// Mesh generator facade.
 pub struct MeshGen;
 
@@ -93,12 +109,34 @@ impl MeshGen {
     ) -> Result<Mesh> {
         generate_mesh(domain, open_boundaries, size, params)
     }
+
+    /// Generate a mesh with internal hard-constraint polylines (PSLG breaklines).
+    pub fn generate_with_constraints(
+        domain: &MultiPolygon,
+        open_boundaries: &[Vec<Point>],
+        constraints: &[ConstraintPolyline],
+        size: &dyn SizeFn,
+        params: &MeshGenParams,
+    ) -> Result<Mesh> {
+        generate_mesh_with_constraints(domain, open_boundaries, constraints, size, params)
+    }
 }
 
 /// Generate a mesh from a water-domain multipolygon and a sizing function.
 pub fn generate_mesh(
     domain: &MultiPolygon,
     open_boundaries: &[Vec<Point>],
+    size: &dyn SizeFn,
+    params: &MeshGenParams,
+) -> Result<Mesh> {
+    generate_mesh_with_constraints(domain, open_boundaries, &[], size, params)
+}
+
+/// Generate a mesh with internal hard-constraint polylines (PSLG breaklines).
+pub fn generate_mesh_with_constraints(
+    domain: &MultiPolygon,
+    open_boundaries: &[Vec<Point>],
+    constraints_input: &[ConstraintPolyline],
     size: &dyn SizeFn,
     params: &MeshGenParams,
 ) -> Result<Mesh> {
@@ -115,7 +153,7 @@ pub fn generate_mesh(
     // boundary slivers are merged/dropped before building the CDT constraints;
     // the filter domain is updated to match so triangles are classified
     // against exactly the domain that was constrained.
-    let (mut points, constraints, filter_domain) =
+    let (mut points, mut constraints, filter_domain) =
         resample_boundary(&cleaned, size, fallback_size, min_size, params.fill_factor)?;
     let index = DomainIndex::new(filter_domain);
     let boundary_count = points.len();
@@ -124,12 +162,35 @@ pub fn generate_mesh(
             "domain boundary has fewer than 3 resampled nodes".into(),
         ));
     }
+
+    // 1b. Resample internal hard constraints (PSLG breaklines) consistently
+    // with the local size function and add them as CDT constraint edges.
+    let mut constraint_groups: Vec<ConstraintGroup> = Vec::new();
+    let mut constraint_segments: Vec<RingSegment> = Vec::new();
+    let constraint_count = append_constraints(
+        &mut points,
+        &mut constraints,
+        constraints_input,
+        &index,
+        size,
+        fallback_size,
+        min_size,
+        params.fill_factor,
+        &mut constraint_groups,
+        &mut constraint_segments,
+    )?;
+    let first_movable = boundary_count + constraint_count;
+    let constraint_tree = if constraint_segments.is_empty() {
+        None
+    } else {
+        Some(RTree::bulk_load(constraint_segments))
+    };
     let boundary_points = points.clone();
 
     // 2. Estimate the target interior node count from the domain area.
     let estimated_total = estimate_node_count(&index, &bbox, size, fallback_size, min_size);
-    let interior_target = (estimated_total - boundary_count as f64).max(0.0);
-    let max_interior = params.max_points.saturating_sub(boundary_count);
+    let interior_target = (estimated_total - first_movable as f64).max(0.0);
+    let max_interior = params.max_points.saturating_sub(first_movable);
     if interior_target > max_interior as f64 {
         return Err(MeshError::Meshing(format!(
             "estimated {estimated_total:.0} nodes exceeds max_points={}",
@@ -147,6 +208,7 @@ pub fn generate_mesh(
         min_size,
         interior_target,
         params,
+        constraint_tree.as_ref(),
     )?;
     points.extend(interior);
 
@@ -166,13 +228,14 @@ pub fn generate_mesh(
         let (updated, max_disp) = relax_step(
             &points,
             &boundary_points,
-            boundary_count,
+            first_movable,
             &cached_elements,
             &index,
             size,
             fallback_size,
             min_size,
             params,
+            constraint_tree.as_ref(),
         );
         points = updated;
         displacement = max_disp;
@@ -202,6 +265,7 @@ pub fn generate_mesh(
     let mesh_z = vec![0.0; n_points];
     let mut mesh =
         Mesh::new(params.title.clone(), points, mesh_z, elements).map_err(MeshError::Meshing)?;
+    mesh.constraint_groups = constraint_groups;
     if params.cleanup {
         mesh.cleanup(&params.cleanup_params);
     }
@@ -564,6 +628,184 @@ fn resample_boundary(
     Ok((points, constraints, MultiPolygon::new(filter_polygons)))
 }
 
+fn resample_constraint(
+    line: &[Point],
+    closed: bool,
+    size: &dyn SizeFn,
+    fallback: f64,
+    min_size: f64,
+    fill_factor: f64,
+) -> Vec<Point> {
+    let m = line.len();
+    if m < 2 {
+        return Vec::new();
+    }
+    let segment_count = if closed { m } else { m - 1 };
+    let mut sampled: Vec<Point> = Vec::new();
+    for seg in 0..segment_count {
+        let a = line[seg];
+        let b = line[(seg + 1) % m];
+        let len = a.distance(b);
+        if len <= 0.0 {
+            continue;
+        }
+        let mid = a.midpoint(b);
+        let h_mid = sample_size(size, mid, fallback, min_size) * fill_factor;
+        let count = ((len / h_mid.max(min_size)).ceil() as usize).clamp(1, 2_000_000);
+        for k in 0..count {
+            let t = k as f64 / count as f64;
+            sampled.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+    }
+    if !closed {
+        if let Some(&last) = line.last() {
+            sampled.push(last);
+        }
+    }
+    let mut dedup: Vec<Point> = Vec::with_capacity(sampled.len());
+    for p in sampled {
+        if dedup.last().is_none_or(|q: &Point| p.distance(*q) > 1e-12) {
+            dedup.push(p);
+        }
+    }
+    if closed && dedup.len() > 1 && dedup[0].distance(*dedup.last().unwrap()) <= 1e-12 {
+        dedup.pop();
+    }
+    dedup
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_constraints(
+    points: &mut Vec<Point>,
+    constraints: &mut Vec<[usize; 2]>,
+    input: &[ConstraintPolyline],
+    index: &DomainIndex,
+    size: &dyn SizeFn,
+    fallback: f64,
+    min_size: f64,
+    fill_factor: f64,
+    groups: &mut Vec<ConstraintGroup>,
+    safety_segments: &mut Vec<RingSegment>,
+) -> Result<usize> {
+    if input.is_empty() {
+        return Ok(0);
+    }
+    let scale = points
+        .iter()
+        .map(|p| p.x.abs().max(p.y.abs()))
+        .fold(1.0_f64, f64::max);
+    let boundary_tol = 1e-9 * scale;
+    let boundary_edges: Vec<(Point, Point)> = constraints
+        .iter()
+        .map(|&[a, b]| (points[a], points[b]))
+        .collect();
+    let mut previous_edges: Vec<(Point, Point)> = Vec::new();
+    let mut added_total = 0usize;
+    for (ci, line) in input.iter().enumerate() {
+        let mut clean: Vec<Point> = Vec::new();
+        for &p in &line.points {
+            if !(p.x.is_finite() && p.y.is_finite()) {
+                return Err(MeshError::Geometry(format!(
+                    "constraint {ci} contains non-finite coordinates"
+                )));
+            }
+            if clean.last().is_none_or(|q: &Point| p.distance(*q) > 0.0) {
+                clean.push(p);
+            }
+        }
+        let mut closed = false;
+        if clean.len() >= 2 && clean[0].distance(*clean.last().unwrap()) <= 1e-12 * scale.max(1.0) {
+            clean.pop();
+            closed = true;
+        }
+        let min_points = if closed { 3 } else { 2 };
+        if clean.len() < min_points {
+            return Err(MeshError::Geometry(format!(
+                "constraint {ci} requires at least {min_points} distinct points"
+            )));
+        }
+        let resampled = resample_constraint(&clean, closed, size, fallback, min_size, fill_factor);
+        if resampled.len() < min_points {
+            return Err(MeshError::Geometry(format!(
+                "constraint {ci} collapsed during resampling"
+            )));
+        }
+        for &p in &resampled {
+            if !index.contains_inclusive(p) || index.boundary_distance(p) <= boundary_tol {
+                return Err(MeshError::Geometry(format!(
+                    "constraint {ci} must lie strictly inside the water domain"
+                )));
+            }
+        }
+        let mut seg_pairs: Vec<(usize, usize)> =
+            (0..resampled.len() - 1).map(|i| (i, i + 1)).collect();
+        if closed {
+            seg_pairs.push((resampled.len() - 1, 0));
+        }
+        for (si, &(i, j)) in seg_pairs.iter().enumerate() {
+            let (a, b) = (resampled[i], resampled[j]);
+            for &(c, d) in &boundary_edges {
+                if segments_intersect(a, b, c, d) {
+                    return Err(MeshError::Geometry(format!(
+                        "constraint {ci} intersects the domain boundary"
+                    )));
+                }
+            }
+            for &(c, d) in &previous_edges {
+                if segments_intersect(a, b, c, d) {
+                    return Err(MeshError::Geometry(format!(
+                        "constraint {ci} intersects another constraint"
+                    )));
+                }
+            }
+            for (sj, &(k, l)) in seg_pairs.iter().enumerate() {
+                if sj <= si + 1 {
+                    continue;
+                }
+                if closed && si == 0 && sj == seg_pairs.len() - 1 {
+                    continue;
+                }
+                if segments_intersect(a, b, resampled[k], resampled[l]) {
+                    return Err(MeshError::Geometry(format!(
+                        "constraint {ci} self-intersects"
+                    )));
+                }
+            }
+        }
+        let start = points.len();
+        points.extend_from_slice(&resampled);
+        let end = points.len();
+        let nodes: Vec<u32> = (start..end).map(|v| v as u32).collect();
+        let edges_before = constraints.len();
+        for w in nodes.windows(2) {
+            constraints.push([w[0] as usize, w[1] as usize]);
+            safety_segments.push(RingSegment {
+                a: points[w[0] as usize],
+                b: points[w[1] as usize],
+            });
+        }
+        if closed {
+            let last = *nodes.last().unwrap() as usize;
+            constraints.push([last, start]);
+            safety_segments.push(RingSegment {
+                a: points[last],
+                b: points[start],
+            });
+        }
+        for &[u, v] in &constraints[edges_before..] {
+            previous_edges.push((points[u], points[v]));
+        }
+        let tag = if line.tag.trim().is_empty() {
+            format!("constraint_{ci}")
+        } else {
+            line.tag.clone()
+        };
+        groups.push(ConstraintGroup { tag, nodes, closed });
+        added_total += resampled.len();
+    }
+    Ok(added_total)
+}
+
 fn estimate_node_count(
     index: &DomainIndex,
     bbox: &crate::geometry::BBox,
@@ -613,6 +855,7 @@ impl PointDistance for IndexedNode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn poisson_interior(
     index: &DomainIndex,
     bbox: &crate::geometry::BBox,
@@ -621,6 +864,7 @@ fn poisson_interior(
     min_size: f64,
     target: usize,
     params: &MeshGenParams,
+    constraint_tree: Option<&RTree<RingSegment>>,
 ) -> Result<Vec<Point>> {
     if target == 0 {
         return Ok(Vec::new());
@@ -641,6 +885,14 @@ fn poisson_interior(
         let h = sample_size(size, p, fallback, min_size);
         if index.boundary_distance(p) < params.boundary_margin * h {
             continue;
+        }
+        if let Some(tree) = constraint_tree {
+            let too_close = tree.nearest_neighbor(&[x, y]).is_some_and(|seg| {
+                point_segment_distance(p, seg.a, seg.b) < params.boundary_margin * h
+            });
+            if too_close {
+                continue;
+            }
         }
         let sep = params.separation;
         if let Some(nearest) = tree.nearest_neighbor(&[x, y]) {
@@ -770,13 +1022,14 @@ fn canonical_triangle(mut tri: [u32; 3]) -> [u32; 3] {
 fn relax_step(
     points: &[Point],
     _boundary_points: &[Point],
-    boundary_count: usize,
+    first_movable: usize,
     elements: &[[u32; 3]],
     index: &DomainIndex,
     size: &dyn SizeFn,
     fallback: f64,
     min_size: f64,
     params: &MeshGenParams,
+    constraint_tree: Option<&RTree<RingSegment>>,
 ) -> (Vec<Point>, f64) {
     let n = points.len();
     let mut edges: Vec<(u32, u32)> = Vec::with_capacity(elements.len() * 3 / 2);
@@ -812,14 +1065,14 @@ fn relax_step(
         let coef = clamped * len;
         let ux = coef * dx / len;
         let uy = coef * dy / len;
-        if (u as usize) >= boundary_count {
+        if (u as usize) >= first_movable {
             fx[u as usize] += ux;
             fy[u as usize] += uy;
             nx_sum[u as usize] += b.x;
             ny_sum[u as usize] += b.y;
             valence[u as usize] += 1;
         }
-        if (v as usize) >= boundary_count {
+        if (v as usize) >= first_movable {
             fx[v as usize] -= ux;
             fy[v as usize] -= uy;
             nx_sum[v as usize] += a.x;
@@ -830,7 +1083,7 @@ fn relax_step(
 
     let mut updated = points.to_vec();
     let mut max_disp = 0.0_f64;
-    for i in boundary_count..n {
+    for i in first_movable..n {
         let val = valence[i];
         if val == 0 {
             continue;
@@ -854,13 +1107,22 @@ fn relax_step(
         let mut moved = false;
         for damp in [1.0, 0.5, 0.25] {
             let cand = Point::new(p.x + ddx * damp, p.y + ddy * damp);
-            if index.contains_inclusive(cand) && index.boundary_distance(cand) >= safety {
-                updated[i] = cand;
-                let step = (ddx * damp).hypot(ddy * damp);
-                max_disp = max_disp.max(step / h.max(min_size));
-                moved = true;
-                break;
+            if !(index.contains_inclusive(cand) && index.boundary_distance(cand) >= safety) {
+                continue;
             }
+            if let Some(tree) = constraint_tree {
+                let too_close = tree
+                    .nearest_neighbor(&[cand.x, cand.y])
+                    .is_some_and(|seg| point_segment_distance(cand, seg.a, seg.b) < safety);
+                if too_close {
+                    continue;
+                }
+            }
+            updated[i] = cand;
+            let step = (ddx * damp).hypot(ddy * damp);
+            max_disp = max_disp.max(step / h.max(min_size));
+            moved = true;
+            break;
         }
         let _ = moved;
     }
@@ -1009,6 +1271,120 @@ mod tests {
         assert_eq!(a.nodes, b.nodes);
         assert_eq!(a.elements, b.elements);
         assert_eq!(a.nodestrings, b.nodestrings);
+    }
+
+    #[test]
+    fn constraints_are_preserved_tagged_and_deterministic() {
+        let domain = MultiPolygon::new(vec![Polygon::new(square(0.0, 0.0, 10_000.0), vec![])]);
+        let line = ConstraintPolyline::new(
+            vec![Point::new(1_500.0, 5_000.0), Point::new(8_500.0, 5_000.0)],
+            "breakwater",
+        );
+        let params = MeshGenParams {
+            max_iter: 12,
+            seed: 7,
+            max_points: 200_000,
+            ..MeshGenParams::default()
+        };
+        let size = |_p: Point| 1_000.0;
+        let mesh = generate_mesh_with_constraints(
+            &domain,
+            &[],
+            std::slice::from_ref(&line),
+            &size,
+            &params,
+        )
+        .unwrap();
+        assert!(mesh.validate().is_valid(), "{:?}", mesh.validate().errors);
+        assert!(mesh.signed_areas().iter().all(|&a| a > 0.0));
+        assert_eq!(mesh.constraint_groups.len(), 1);
+        assert_eq!(mesh.constraint_groups[0].tag, "breakwater");
+        assert!(!mesh.constraint_groups[0].closed);
+        assert!(mesh.constraint_groups[0].nodes.len() >= 2);
+        for &v in &mesh.constraint_groups[0].nodes {
+            assert!((mesh.nodes[v as usize].y - 5_000.0).abs() < 1e-9);
+        }
+        let edges: BTreeSet<(u32, u32)> = mesh
+            .elements
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        let constraint_edges = mesh.constraint_edges();
+        assert!(!constraint_edges.is_empty());
+        for edge in &constraint_edges {
+            assert!(edges.contains(edge), "missing constraint edge {edge:?}");
+        }
+        let again = generate_mesh_with_constraints(&domain, &[], &[line], &size, &params).unwrap();
+        assert_eq!(mesh.nodes, again.nodes);
+        assert_eq!(mesh.elements, again.elements);
+        assert_eq!(mesh.constraint_groups, again.constraint_groups);
+    }
+
+    #[test]
+    fn closed_constraint_loop_and_invalid_constraints() {
+        let domain = MultiPolygon::new(vec![Polygon::new(square(0.0, 0.0, 10_000.0), vec![])]);
+        let ring = ConstraintPolyline::new(
+            vec![
+                Point::new(4_000.0, 4_000.0),
+                Point::new(6_000.0, 4_000.0),
+                Point::new(6_000.0, 6_000.0),
+                Point::new(4_000.0, 6_000.0),
+                Point::new(4_000.0, 4_000.0),
+            ],
+            "revetment",
+        );
+        let params = MeshGenParams {
+            max_iter: 8,
+            seed: 3,
+            max_points: 100_000,
+            ..MeshGenParams::default()
+        };
+        let size = |_p: Point| 1_000.0;
+        let mesh = generate_mesh_with_constraints(&domain, &[], &[ring], &size, &params).unwrap();
+        assert!(mesh.validate().is_valid(), "{:?}", mesh.validate().errors);
+        assert!(mesh.constraint_groups[0].closed);
+        let edges: BTreeSet<(u32, u32)> = mesh
+            .elements
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        for edge in mesh.constraint_edges() {
+            assert!(
+                edges.contains(&edge),
+                "missing closed constraint edge {edge:?}"
+            );
+        }
+
+        let outside = ConstraintPolyline::new(
+            vec![Point::new(-100.0, 5_000.0), Point::new(5_000.0, 5_000.0)],
+            "outside",
+        );
+        assert!(generate_mesh_with_constraints(&domain, &[], &[outside], &size, &params).is_err());
+        let crossing = vec![
+            ConstraintPolyline::new(
+                vec![Point::new(2_000.0, 2_000.0), Point::new(8_000.0, 8_000.0)],
+                "a",
+            ),
+            ConstraintPolyline::new(
+                vec![Point::new(2_000.0, 8_000.0), Point::new(8_000.0, 2_000.0)],
+                "b",
+            ),
+        ];
+        assert!(generate_mesh_with_constraints(&domain, &[], &crossing, &size, &params).is_err());
+        let self_crossing = vec![ConstraintPolyline::new(
+            vec![
+                Point::new(2_000.0, 2_000.0),
+                Point::new(8_000.0, 8_000.0),
+                Point::new(2_000.0, 8_000.0),
+                Point::new(8_000.0, 2_000.0),
+            ],
+            "self",
+        )];
+        assert!(
+            generate_mesh_with_constraints(&domain, &[], &self_crossing, &size, &params).is_err()
+        );
     }
 
     #[test]

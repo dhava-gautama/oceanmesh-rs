@@ -49,6 +49,14 @@ pub struct Nodestring {
     pub nodes: Vec<u32>,
 }
 
+/// A tagged internal constraint polyline (PSLG breakline) preserved in a mesh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintGroup {
+    pub tag: String,
+    pub nodes: Vec<u32>,
+    pub closed: bool,
+}
+
 /// Unstructured triangular mesh in projected coordinates (metres).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mesh {
@@ -58,6 +66,7 @@ pub struct Mesh {
     pub z: Vec<f64>,
     pub elements: Vec<[u32; 3]>,
     pub nodestrings: Vec<Nodestring>,
+    pub constraint_groups: Vec<ConstraintGroup>,
 }
 
 /// Mesh cleanup options.
@@ -167,6 +176,7 @@ impl Mesh {
             z,
             elements,
             nodestrings: Vec::new(),
+            constraint_groups: Vec::new(),
         })
     }
 
@@ -188,6 +198,57 @@ impl Mesh {
             self.nodes[tri[1] as usize],
             self.nodes[tri[2] as usize],
         )
+    }
+
+    /// Undirected internal constraint edges as deterministic sorted pairs.
+    pub fn constraint_edges(&self) -> Vec<(u32, u32)> {
+        let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for group in &self.constraint_groups {
+            let n = group.nodes.len();
+            if n < 2 {
+                continue;
+            }
+            for w in group.nodes.windows(2) {
+                if w[0] != w[1] {
+                    set.insert(edge_key(w[0], w[1]));
+                }
+            }
+            if group.closed && group.nodes[0] != group.nodes[n - 1] {
+                set.insert(edge_key(group.nodes[0], group.nodes[n - 1]));
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    fn constraint_vertex_set(&self) -> BTreeSet<u32> {
+        let mut set = BTreeSet::new();
+        for group in &self.constraint_groups {
+            for &node in &group.nodes {
+                set.insert(node);
+            }
+        }
+        set
+    }
+
+    fn remap_constraint_groups(&mut self, map: &[Option<u32>]) {
+        for group in &mut self.constraint_groups {
+            let mut remapped: Vec<u32> = Vec::with_capacity(group.nodes.len());
+            for &v in &group.nodes {
+                if let Some(m) = map.get(v as usize).copied().flatten() {
+                    if remapped.last().copied() != Some(m) {
+                        remapped.push(m);
+                    }
+                }
+            }
+            if group.closed
+                && remapped.len() > 1
+                && remapped.first().copied() == remapped.last().copied()
+            {
+                remapped.pop();
+            }
+            group.nodes = remapped;
+        }
+        self.constraint_groups.retain(|g| g.nodes.len() >= 2);
     }
 
     pub fn signed_areas(&self) -> Vec<f64> {
@@ -579,6 +640,7 @@ impl Mesh {
         };
         let scale = bbox.width().max(bbox.height()).max(1.0);
         let tol = 1e-10 * scale;
+        let constraint_vertices = self.constraint_vertex_set();
         let mut order: Vec<usize> = (0..self.nodes.len()).collect();
         order.sort_by(|&a, &b| {
             self.nodes[a]
@@ -597,6 +659,10 @@ impl Mesh {
         let mut canonical: Vec<usize> = Vec::new();
         for &idx in &order {
             let p = self.nodes[idx];
+            if constraint_vertices.contains(&(idx as u32)) {
+                canonical.push(idx);
+                continue;
+            }
             let mut found = None;
             for &c in &canonical {
                 if self.nodes[c].distance_sq(p) <= tol * tol {
@@ -655,6 +721,7 @@ impl Mesh {
                 }
             }
             self.remap_nodestrings(&map);
+            self.remap_constraint_groups(&map);
         }
         self.nodes = new_nodes;
         self.z = new_z;
@@ -833,6 +900,7 @@ impl Mesh {
 
     fn fix_low_valence(&mut self) -> usize {
         let mut removed_total = 0usize;
+        let constraint_vertices = self.constraint_vertex_set();
         let max_passes = 64;
         for _ in 0..max_passes {
             let counts = self.edge_counts();
@@ -851,7 +919,10 @@ impl Mesh {
             }
             let mut candidate: Option<(u32, [u32; 3])> = None;
             for (&v, tris) in &incident {
-                if boundary_vertices.contains(&v) || tris.len() != 3 {
+                if boundary_vertices.contains(&v)
+                    || constraint_vertices.contains(&v)
+                    || tris.len() != 3
+                {
                     continue;
                 }
                 let mut neighbors: BTreeSet<u32> = BTreeSet::new();
@@ -920,6 +991,7 @@ impl Mesh {
             .bbox()
             .map_or(1.0, |b| b.width().max(b.height()).max(1.0));
         let area_eps = 1e-14 * scale * scale;
+        let protected: BTreeSet<(u32, u32)> = self.constraint_edges().into_iter().collect();
         let mut total = 0usize;
 
         for _ in 0..max_passes {
@@ -936,7 +1008,7 @@ impl Mesh {
             let mut touched_vertices: BTreeSet<u32> = BTreeSet::new();
             let mut flips: Vec<(usize, usize, [u32; 3], [u32; 3])> = Vec::new();
             for (&(a, b), adj) in &edge_map {
-                if adj.len() != 2 {
+                if adj.len() != 2 || protected.contains(&(a, b)) {
                     continue;
                 }
                 if touched_vertices.contains(&a) || touched_vertices.contains(&b) {
@@ -1015,6 +1087,7 @@ impl Mesh {
         let area_eps = 1e-14 * scale * scale;
         let n = self.nodes.len();
         let boundary = self.boundary_vertex_set();
+        let constraint_vertices = self.constraint_vertex_set();
         let boundary_segments: Vec<BoundarySegment> = self
             .boundary_edges()
             .into_iter()
@@ -1044,7 +1117,10 @@ impl Mesh {
         for _ in 0..iterations {
             let mut moved_this_pass = 0usize;
             for v in 0..n {
-                if boundary.contains(&(v as u32)) || neighbors[v].is_empty() {
+                if boundary.contains(&(v as u32))
+                    || constraint_vertices.contains(&(v as u32))
+                    || neighbors[v].is_empty()
+                {
                     continue;
                 }
                 let old = self.nodes[v];
@@ -1266,6 +1342,36 @@ impl Mesh {
                 report.errors.push(format!(
                     "boundary vertex {v} is not watertight (in-degree mismatch)"
                 ));
+            }
+        }
+        for (gi, group) in self.constraint_groups.iter().enumerate() {
+            if group.nodes.len() < 2 {
+                report
+                    .errors
+                    .push(format!("constraint group {gi} has fewer than 2 nodes"));
+                continue;
+            }
+            for &node in &group.nodes {
+                if node as usize >= n {
+                    report.errors.push(format!(
+                        "constraint group {gi} references out-of-range node {node}"
+                    ));
+                }
+            }
+            let mut pairs: Vec<(u32, u32)> = group.nodes.windows(2).map(|w| (w[0], w[1])).collect();
+            if group.closed {
+                let n_nodes = group.nodes.len();
+                pairs.push((group.nodes[n_nodes - 1], group.nodes[0]));
+            }
+            for (a, b) in pairs {
+                if a as usize >= n || b as usize >= n {
+                    continue;
+                }
+                if edge_counts.get(&edge_key(a, b)).copied().unwrap_or(0) == 0 {
+                    report.errors.push(format!(
+                        "constraint group {gi} edge ({a}, {b}) is missing from mesh elements"
+                    ));
+                }
             }
         }
         report.n_boundary_loops = self.boundary_loops().len();
@@ -1552,5 +1658,43 @@ mod tests {
                 depth
             });
         }
+    }
+    #[test]
+    fn cleanup_protects_constraint_edges_from_sliver_flips() {
+        let nodes = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1_000.0, 0.0),
+            Point::new(500.0, 5.0),
+            Point::new(500.0, -600.0),
+        ];
+        let mut mesh =
+            Mesh::new("sliver", nodes, vec![0.0; 4], vec![[0, 1, 2], [0, 3, 1]]).unwrap();
+        mesh.constraint_groups.push(ConstraintGroup {
+            tag: "breakwater".into(),
+            nodes: vec![0, 1],
+            closed: false,
+        });
+        let params = CleanupParams {
+            merge_duplicates: false,
+            fix_low_valence: false,
+            flip_slivers: true,
+            smooth_iterations: 0,
+            ..CleanupParams::default()
+        };
+        let report = mesh.cleanup(&params);
+        assert_eq!(report.flipped_edges, 0);
+        let edges: BTreeSet<(u32, u32)> = mesh
+            .elements
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        for edge in mesh.constraint_edges() {
+            assert!(
+                edges.contains(&edge),
+                "constraint edge {edge:?} was removed"
+            );
+        }
+        assert!(mesh.validate().is_valid(), "{:?}", mesh.validate().errors);
     }
 }
