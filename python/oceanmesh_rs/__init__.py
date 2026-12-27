@@ -1,0 +1,25 @@
+"""oceanmesh-rs: fast, pure-Rust unstructured coastal ocean mesh generation.
+
+The public API follows the four OceanMesh2D stages: :class:`GeoData` →
+:class:`EdgeFx` → :class:`MeshGen` → :class:`Mesh`.
+"""
+
+from ._core import __version__
+from .edgefx import EdgeFx
+from .geodata import GeoData
+from .geometry import dpoly, inpoly, limgrad
+from .meshgen import MeshGen
+from .msh import Mesh, Nodestring, ValidationReport
+
+__all__ = [
+    "EdgeFx",
+    "GeoData",
+    "Mesh",
+    "MeshGen",
+    "Nodestring",
+    "ValidationReport",
+    "__version__",
+    "dpoly",
+    "inpoly",
+    "limgrad",
+]

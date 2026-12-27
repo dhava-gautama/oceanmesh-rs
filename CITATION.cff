@@ -1,0 +1,71 @@
+cff-version: 1.2.0
+message: "If you use oceanmesh-rs in academic work, please cite the software and the foundational OceanMesh2D and DistMesh papers."
+title: "oceanmesh-rs"
+abstract: "Fast, pure-Rust unstructured coastal ocean mesh generation with Python bindings and native ADCIRC/SCHISM/SMS/Gmsh I/O."
+type: software
+version: 0.1.0
+date-released: 2026-12-27
+license: "MIT OR Apache-2.0"
+authors:
+  - name: "oceanmesh-rs contributors"
+repository-code: "https://github.com/dhava-gautama/oceanmesh-rs"
+homepage: "https://github.com/dhava-gautama/oceanmesh-rs"
+keywords:
+  - coastal ocean modeling
+  - unstructured mesh generation
+  - DistMesh
+  - OceanMesh2D
+  - ADCIRC
+  - SCHISM
+  - Sunda Strait
+  - Banten
+references:
+  - type: article
+    title: "OceanMesh2D: User-guided design of locally anisotropic 2D triangular meshes for coastal ocean modeling"
+    authors:
+      - family-names: Roberts
+        given-names: Keith J.
+      - family-names: Pringle
+        given-names: William J.
+      - family-names: Westerink
+        given-names: Joannes J.
+    journal: "Geoscientific Model Development"
+    volume: 12
+    start: 2429
+    end: 2453
+    year: 2019
+    doi: "10.5194/gmd-12-2429-2019"
+  - type: article
+    title: "A simple mesh generator in MATLAB"
+    authors:
+      - family-names: Persson
+        given-names: Per-Olof
+      - family-names: Strang
+        given-names: Gilbert
+    journal: "SIAM Review"
+    volume: 46
+    issue: 2
+    start: 329
+    end: 345
+    year: 2004
+    doi: "10.1137/S0036144503429121"
+  - type: article
+    title: "A global self-consistent, hierarchical, high-resolution shoreline database"
+    authors:
+      - family-names: Wessel
+        given-names: Paul
+      - family-names: Smith
+        given-names: Walter H. F.
+    journal: "Journal of Geophysical Research: Solid Earth"
+    volume: 101
+    issue: B4
+    start: 8741
+    end: 8743
+    year: 1996
+    doi: "10.1029/96JB00104"
+  - type: dataset
+    title: "GEBCO_2020 Grid"
+    authors:
+      - name: "GEBCO Compilation Group"
+    year: 2020
+    doi: "10.5285/a29c5465-b138-234d-e053-6c86abc040b9"

@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust + Python quality gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install maturin pytest hypothesis ruff mypy \
+            numpy matplotlib xarray shapely pyogrio pyproj rasterio geopandas pandas scipy
+
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust unit and property tests
+        run: cargo test --workspace
+
+      - name: Build and install Python extension
+        run: |
+          maturin build --release --out dist
+          pip install --force-reinstall --no-deps dist/*.whl
+
+      - name: Python unit and property tests
+        run: pytest -q
+
+      - name: Ruff format and lint
+        run: |
+          ruff format --check python tests examples benchmarks
+          ruff check python tests examples benchmarks
+
+      - name: Mypy
+        run: mypy python/oceanmesh_rs
+
+      - name: CLI smoke test
+        run: cargo run -p oceanmesh-cli -- --help

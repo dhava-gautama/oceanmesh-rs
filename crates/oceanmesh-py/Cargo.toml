@@ -1,0 +1,19 @@
+[package]
+name = "oceanmesh-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PyO3 bindings for oceanmesh-core."
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oceanmesh-core = { workspace = true }
+pyo3 = { workspace = true, features = ["extension-module"] }
+numpy = { workspace = true }

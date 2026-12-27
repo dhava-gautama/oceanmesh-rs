@@ -1,0 +1,228 @@
+# oceanmesh-rs
+
+[![CI](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
+[![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](pyproject.toml)
+
+Fast, pure-Rust unstructured coastal ocean mesh generation with ergonomic Python bindings (`PyO3` + NumPy) and a standalone CLI.
+
+`oceanmesh-rs` implements the four-stage OceanMesh2D workflow — **GeoData → EdgeFx → MeshGen → Mesh** — without CGAL, C++, GDAL, or MATLAB runtime dependencies. The Rust core handles exact-predicate geometry, spatial indexing, coastal size functions, constrained DistMesh-style mesh generation, topology cleanup, quality diagnostics, and native ocean-model I/O. Python handles geospatial files with standard wheel packages (`rasterio`, `pyogrio`/`shapely`, `pyproj`) and offers plotting and export helpers.
+
+![Sunda Strait multi-island mesh](docs/images/sunda_strait_mesh.png)
+
+*Sunda Strait (Selat Sunda) multi-island mesh from full GEBCO_2020 + GSHHG data — 10,765 nodes, 19,525 elements, minimum angle 21.86°, median minimum angle 49.59°.*
+
+```text
+GeoData ──► EdgeFx ──► MeshGen ──► Mesh
+ domain      sizing     constrained   cleanup, quality,
+ + bathy     functions  DistMesh      validation, I/O
+```
+
+## Why oceanmesh-rs?
+
+| | **oceanmesh-rs** | OceanMesh2D (MATLAB) | CHLNDDEV/oceanmesh (Python/C++) |
+| --- | --- | --- | --- |
+| Runtime | Pure Rust core, PyO3/NumPy Python layer, standalone CLI | MATLAB + `m_map` | Python bindings around CGAL/C++ |
+| Install friction | Prebuilt wheels built in CI; source install needs only Rust 1.85+ | MATLAB license + manual setup scripts | CGAL, Boost/GMP/MPFR, C++ toolchain (or conda) |
+| License | MIT OR Apache-2.0 | GPL-3.0 | GPL-3.0 |
+| Native I/O | ADCIRC `fort.14`, SCHISM `.gr3`, SMS `.2dm`, Gmsh `.msh`, SWAN boundary export | ADCIRC, SCHISM, SMS, WW3 utilities | ADCIRC/SCHISM/SMS workflows |
+| Determinism | Fixed-seed byte-deterministic output; lossless `fort.14`/`.gr3`/`.2dm` round-trips | MATLAB RNG and version dependent | Depends on CGAL/version/platform |
+| Python API | `oceanmesh_rs`: `GeoData → EdgeFx → MeshGen → Mesh` | MATLAB classes/scripts | Python `oceanmesh` package |
+
+## Installation
+
+**Current status:** `oceanmesh-rs` is **not yet published on PyPI**; the PyPI release is planned as **v0.1.0**.
+
+Install from GitHub source (requires Rust 1.85+ and Python 3.10–3.13):
+
+```bash
+pip install "git+https://github.com/dhava-gautama/oceanmesh-rs.git"
+```
+
+Or clone and build locally:
+
+```bash
+git clone https://github.com/dhava-gautama/oceanmesh-rs.git
+cd oceanmesh-rs
+python3 -m venv .venv && source .venv/bin/activate
+pip install -U pip maturin
+maturin develop --release
+# optional dev + geospatial extras:
+pip install -e ".[dev]"
+```
+
+*Coming with v0.1.0 (not yet published on PyPI):*
+
+```bash
+pip install oceanmesh-rs                    # planned PyPI install
+pip install "oceanmesh-rs[geo,plot]"        # planned PyPI install with geospatial + plotting extras
+```
+
+Prebuilt wheel workflows cover Linux (manylinux), macOS (arm64 and x86_64), and Windows x64 for Python 3.10–3.13.
+
+## Quickstart
+
+```python
+import numpy as np
+from oceanmesh_rs import GeoData, EdgeFx, MeshGen
+
+# Planar metric domain: a square with a square island hole (metres).
+outer = np.array([[0, 0], [12000, 0], [12000, 12000], [0, 12000]], float)
+island = np.array([[4000, 4000], [8000, 4000], [8000, 8000], [4000, 8000]], float)
+open_boundary = [np.array([[0, 0], [12000, 0]])]
+
+geodata = GeoData.from_planar(
+    [(outer, [island])],
+    open_boundaries=open_boundary,
+    elevation=np.full((25, 25), -50.0),          # north-up bed elevation (m, +up)
+    elevation_bounds=(0, 0, 12000, 12000),
+)
+
+edgefx = EdgeFx(
+    geodata,
+    h0=600.0,          # minimum edge length (m)
+    max_el=2500.0,     # maximum edge length (m)
+    dis=0.08,          # shoreline-distance growth rate
+    wl=60.0,           # elements per M2 wavelength (needs bathymetry)
+    grade=0.20,        # maximum size-function gradient
+)
+
+mesh = MeshGen(geodata, edgefx, max_iter=12, seed=7).generate()
+print(mesh, mesh.quality())
+print(mesh.validate())
+
+mesh.write_fort14("annulus.fort.14")
+mesh.write_gr3("annulus.gr3")
+mesh.write_2dm("annulus.2dm")
+mesh.write_msh("annulus.msh")
+mesh.write_swan_boundary("annulus_open.swan")
+```
+
+### Real coastal data (Sunda Strait / Banten)
+
+`GeoData.from_files` clips land polygons to a lon/lat box, builds the water-domain multipolygon, derives open-boundary segments on the box edges, chooses a local metric projection (stereographic or a user CRS), and clips the bathymetry GeoTIFF. `EdgeFx` resamples everything onto a metric sizing grid; `MeshGen` returns a metric mesh with bed elevation sampled from the source raster.
+
+```python
+from oceanmesh_rs import GeoData, EdgeFx, MeshGen
+
+geodata = GeoData.from_files(
+    (105.05, -6.95, 106.65, -5.70),           # lon/lat bbox
+    "data/processed/sunda_land.geojson",      # GSHHG land polygons
+    "data/processed/sunda_bathy.tif",         # GEBCO bed elevation (m, +up)
+)
+edgefx = EdgeFx(geodata, h0=800.0, max_el=3200.0, dis=0.12, wl=60.0, grade=0.2)
+mesh = MeshGen(geodata, edgefx, max_iter=14, seed=42).generate()
+mesh.write_fort14("sunda_strait.fort.14")
+mesh.plot(save="sunda_strait_mesh.png")
+```
+
+### Public data and showcase examples
+
+Never commit raw bathymetry/coastline datasets; fetch them reproducibly on your machine:
+
+```bash
+python examples/fetch_public_data.py --region sunda    # GEBCO_2020 + GSHHG -> data/processed
+python examples/fetch_public_data.py --region banten
+python examples/fetch_public_data.py --region sunda_banten   # small fixture in tests/fixtures
+
+python examples/sunda_strait_mesh.py --resolution medium
+python examples/banten_coastal_mesh.py --resolution medium
+```
+
+The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWatch ERDDAP, local/remote SRTM15+ NetCDF, BATNAS GeoTIFF (clipped and vertically standardized), and OSM coastline ways via Overpass. Processed outputs are standardized to land GeoJSON plus north-up float32 bed-elevation GeoTIFF (metres, positive up). The repository commits only the small `sunda_banten` fixture (`tests/fixtures/`, ~50 KB) and the fetch script.
+
+### Command-line tool
+
+```bash
+oceanmesh generate config.toml --out-dir out
+oceanmesh info out/mesh.fort.14
+oceanmesh validate out/mesh.gr3
+oceanmesh convert out/mesh.fort.14 out/mesh.2dm
+```
+
+`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats). See [`docs/API.md`](docs/API.md) for the schema. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
+
+## Sunda Strait / Banten benchmarks
+
+Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land polygons. Hardware metadata is captured in [`benchmarks/results/benchmarks.json`](benchmarks/results/benchmarks.json): AMD Ryzen 7 8700F 8-Core Processor (8 logical vCPUs), 5.8 GB RAM, Linux kernel 6.6.114.1-microsoft-standard-WSL2 (x86_64), Python 3.12.3, rustc 1.85.0, release profile (`lto = thin`, `codegen-units = 1`). Each case runs in a fresh subprocess; peak RSS comes from `getrusage(RUSAGE_SELF)`. MeshGen wall time covers boundary resampling, Poisson placement, constrained DistMesh relaxation, cleanup, topology validation, and bathymetry interpolation.
+
+| Region | Resolution | h0 (m) | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (°) | Median min angle (°) | Mean quality | Valid |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Banten | coarse | 1500 | 2,902 | 5,214 | 0.124 | 42,034 | 161.6 | 21.16 | 49.51 | 0.948 | yes |
+| Banten | medium | 800 | 7,397 | 13,599 | 0.488 | 27,865 | 166.9 | 21.28 | 49.56 | 0.949 | yes |
+| Banten | high | 350 | 22,446 | 41,974 | 2.175 | 19,300 | 198.5 | 20.72 | 49.86 | 0.953 | yes |
+| Sunda Strait | coarse | 1500 | 4,359 | 7,736 | 0.237 | 32,574 | 162.5 | 21.54 | 49.10 | 0.945 | yes |
+| Sunda Strait | medium | 800 | 10,780 | 19,555 | 0.736 | 26,574 | 169.2 | 21.86 | 49.59 | 0.949 | yes |
+| Sunda Strait | high | 350 | 32,082 | 59,414 | 3.318 | 17,906 | 208.7 | 21.36 | 49.84 | 0.952 | yes |
+
+Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md); `benchmarks/run_benchmarks.py` refuses to write artifacts containing IPv4 addresses, local paths, usernames, or hostnames.
+
+![Benchmark runtime, throughput, and quality](docs/images/benchmark_plot.png)
+
+### Mesh visuals
+
+![Banten coastal mesh](docs/images/banten_coastal_mesh.png)
+
+*Banten coastal waters example mesh (6,788 nodes, 12,454 elements, minimum angle 21.51°) showing the northern Java Sea shelf and southern Sunda Strait bathymetry transition.*
+
+![Sunda Strait size function](docs/images/sunda_strait_size_function.png)
+
+*Gradient-limited EdgeFx size function (shoreline-distance + M2 wavelength components) on the Sunda Strait domain.*
+
+Quality distributions and further diagnostics are written by the examples to `examples/output/`; a sample is committed at [`docs/images/sunda_strait_quality.png`](docs/images/sunda_strait_quality.png).
+
+## Quality invariants and tests
+
+Every generated mesh is checked against hard invariants in Rust (`proptest`) and Python (`pytest` + `hypothesis`):
+
+- 100% strictly positive triangle signed areas (CCW orientation, no inverted or zero-area elements).
+- 2-manifold topology: every edge shared by 1 or 2 triangles, no duplicate vertices, no isolated nodes, closed watertight boundary loops.
+- Gradient-limited size functions: `|h_i − h_j| <= grade * distance_ij` across every adjacent grid edge.
+- Mainland/island boundary slivers removed deterministically; Sunda/Banten regression fixtures require `min_angle >= 20°`.
+- Byte-for-byte deterministic output for a fixed seed.
+- Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
+- CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert`.
+
+Run locally:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+pytest -q
+ruff format --check python tests examples benchmarks
+ruff check python tests examples benchmarks
+mypy python/oceanmesh_rs
+```
+
+## Workspace layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/oceanmesh-core` | Pure-Rust geometry, sizing, mesher, cleanup, validation, I/O |
+| `crates/oceanmesh-py` | `PyO3`/NumPy bindings (`oceanmesh_rs._core`) |
+| `crates/oceanmesh-cli` | `oceanmesh` CLI (`generate`, `info`, `validate`, `convert`) |
+| `python/oceanmesh_rs` | `GeoData`, `EdgeFx`, `MeshGen`, `Mesh`, plotting, exports |
+| `examples/` | Data fetch helper + Sunda Strait / Banten examples |
+| `benchmarks/` | Benchmark runner, recorded JSON/Markdown, plot |
+| `docs/API.md` | API reference and CLI config schema |
+| `tests/` | Python tests, property tests, small real fixture |
+| `.github/workflows/` | CI, cross-platform wheels, tagged releases |
+
+## Scope (KISS v0.1)
+
+The v0.1 pipeline focuses on mesh generation, sizing, cleanup, validation, and mesh I/O. Legacy MATLAB-only ADCIRC forcing/utility formats (`fort.13`/`fort.15`, weir structures, SAL) are deferred until after v1.0.
+
+## License and citations
+
+Dual-licensed under **MIT OR Apache-2.0** (see [`LICENSE-MIT`](LICENSE-MIT), [`LICENSE-APACHE`](LICENSE-APACHE)). Citation metadata is in [`CITATION.cff`](CITATION.cff).
+
+The pipeline and coastal heuristics follow the ideas of OceanMesh2D and DistMesh. This is an original clean-room Rust/Python implementation; no GPL MATLAB code is copied or translated.
+
+- Roberts, K. J., Pringle, W. J., & Westerink, J. J. (2019). *OceanMesh2D: User-guided design of locally anisotropic 2D triangular meshes for coastal ocean modeling.* Geoscientific Model Development, 12, 2429–2453. https://doi.org/10.5194/gmd-12-2429-2019
+- Persson, P.-O., & Strang, G. (2004). *A simple mesh generator in MATLAB.* SIAM Review, 46(2), 329–345. https://doi.org/10.1137/S0036144503429121
+- Wessel, P., & Smith, W. H. F. (1996). *A global self-consistent, hierarchical, high-resolution shoreline database.* JGR Solid Earth, 101(B4), 8741–8743. (GSHHG shoreline data)
+- GEBCO Compilation Group (2020). *GEBCO_2020 Grid.* https://doi.org/10.5285/a29c5465-b138-234d-e053-6c86abc040b9
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, clean-room rules, and the release process.

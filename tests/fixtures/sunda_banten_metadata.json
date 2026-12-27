@@ -1,0 +1,24 @@
+{
+  "name": "sunda_banten",
+  "region": "sunda_banten",
+  "bbox_lonlat": [
+    105.05,
+    -6.95,
+    106.65,
+    -5.7
+  ],
+  "land_source": "gshhg",
+  "land_url": "https://www.soest.hawaii.edu/pwessel/gshhg/gshhg-shp-2.3.7.zip",
+  "land_simplify_deg": 0.003,
+  "land_polygon_count": 105,
+  "bathy_source": "gebco",
+  "bathy_description": "GEBCO_2020 subset via NOAA CoastWatch ERDDAP (15 arc-sec)",
+  "bathy_downsample": 4,
+  "bathy_shape": [
+    76,
+    97
+  ],
+  "vertical_convention": "bed elevation metres, positive up (negative below sea level)",
+  "generated_utc": "2026-12-26T17:03:17Z",
+  "notes": "Public data; see original dataset terms and citations. Not for navigation."
+}

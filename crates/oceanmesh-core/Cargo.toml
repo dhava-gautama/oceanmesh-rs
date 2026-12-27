@@ -1,0 +1,20 @@
+[package]
+name = "oceanmesh-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust geometry, sizing, meshing, and ocean-model I/O for oceanmesh-rs."
+
+[dependencies]
+robust = { workspace = true }
+rstar = { workspace = true }
+rayon = { workspace = true }
+spade = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = "=1.6.0"

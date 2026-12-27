@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Python build/test artifacts
+.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Large local geospatial datasets (public fetch scripts regenerate these)
+data/raw/
+data/processed/
+examples/output/
+benchmarks/output/
+*.part
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Native extension build artifacts
+*.so
+*.pyd
+*.dylib
