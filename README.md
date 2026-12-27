@@ -26,7 +26,7 @@ GeoData ──► EdgeFx ──► MeshGen ──► Mesh
 | Runtime | Pure Rust core, PyO3/NumPy Python layer, standalone CLI | MATLAB + `m_map` | Python bindings around CGAL/C++ |
 | Install friction | Prebuilt wheels built in CI; source install needs only Rust 1.85+ | MATLAB license + manual setup scripts | CGAL, Boost/GMP/MPFR, C++ toolchain (or conda) |
 | License | MIT | GPL-3.0 | GPL-3.0 |
-| Native I/O | ADCIRC `fort.14`, SCHISM `.gr3`, SMS `.2dm`, Gmsh `.msh`, SWAN boundary export | ADCIRC, SCHISM, SMS, WW3 utilities | ADCIRC/SCHISM/SMS workflows |
+| Native I/O | ADCIRC `fort.14`, SCHISM `.gr3`, CF/UGRID 1.0 `.nc`, FVCOM `.dat`, MIKE 21 `.mesh`, WW3 `.msh`/`.obc`, SWAN `.fort.14`/`.node`+`.ele`/boundary, SMS/TUFLOW FV `.2dm`, Gmsh `.msh` | ADCIRC, SCHISM, SMS, WW3 utilities | ADCIRC/SCHISM/SMS workflows |
 | Determinism | Fixed-seed byte-deterministic output; lossless `fort.14`/`.gr3`/`.2dm` round-trips | MATLAB RNG and version dependent | Depends on CGAL/version/platform |
 | Python API | `oceanmesh_rs`: `GeoData → EdgeFx → MeshGen → Mesh` | MATLAB classes/scripts | Python `oceanmesh` package |
 
@@ -64,8 +64,8 @@ ll.write_fort14("sunda.fort.14")            # ADCIRC (depth positive down)
 ll.write_ugrid("sunda_ugrid.nc")            # CF/UGRID 1.0 for Delft3D-FM, QGIS/MDAL, uxarray
 ll.write_fvcom("sunda_fvcom")               # sunda_fvcom_grd.dat, _dep.dat, _obc.dat
 ll.write_mike21("sunda.mesh")               # MIKE 21 ASCII; positive_down=False default
-mesh.write_triangle("sunda_swan")           # sunda_swan.node + sunda_swan.ele
-mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary nodes
+mesh.write_triangle("sunda_swan")           # metric mesh coords; use ll.write_triangle(...) for lon/lat
+mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary node ids (coordinate-independent)
 ```
 
 `mesh.depth` returns bathymetry positive down (`-z`); `mesh.elevation` returns bed elevation positive up (`z`). `mesh.set_depth(values, positive_down=True)` accepts either convention. Exporter-specific conventions are documented in [`docs/API.md`](docs/API.md).
@@ -142,23 +142,38 @@ mesh.write_msh("annulus.msh")
 mesh.write_swan_boundary("annulus_open.swan")
 ```
 
-### Real coastal data (Sunda Strait / Banten)
+### Multi-tile topobathy and contour domains (DEMNAS + BATNAS)
 
-`GeoData.from_files` clips land polygons to a lon/lat box, builds the water-domain multipolygon, derives open-boundary segments on the box edges, chooses a local metric projection (stereographic or a user CRS), and clips the bathymetry GeoTIFF. `EdgeFx` resamples everything onto a metric sizing grid; `MeshGen` returns a metric mesh with bed elevation sampled from the source raster.
+`GeoData.from_files` accepts a single raster, a tile directory, a glob, a list of tiles, or a `.vrt` for both `topo_path` (high-resolution topography/topobathy, e.g. DEMNAS) and `bathy_path` (offshore bathymetry, e.g. BATNAS, GEBCO, or SRTM15+). Tiles are read through `rasterio` windows (`from_bounds`) with `out_shape` overview decimation, and the working grid is capped by `max_raster_pixels` (default 4 million), so multi-gigabyte DEMs are never materialized at native resolution. Elevations are blended across a smoothstep seam (`blend_level ± blend_half_width`), and `contour_level` extracts the water/inundation domain (`0.0` m for a port/breakwater shoreline, `+10.0` m for overland wetting/drying). Land-polygon domains (`land_path=...`) and explicit CRS/projection options remain available as before.
 
 ```python
 from oceanmesh_rs import GeoData, EdgeFx, MeshGen
 
 geodata = GeoData.from_files(
-    (105.05, -6.95, 106.65, -5.70),           # lon/lat bbox
-    "data/processed/sunda_land.geojson",      # GSHHG land polygons
-    "data/processed/sunda_bathy.tif",         # GEBCO bed elevation (m, +up)
+    (105.74, -6.14, 106.04, -5.86),        # Merak–Anyer, northern Sunda Strait
+    topo_path="data/demnas",               # GeoTIFF / tile directory / glob / list / .vrt
+    bathy_path="data/batnas.tif",          # offshore bathymetry (m, +up)
+    contour_level=0.0,                     # water where blended elevation <= 0 m
+    raster_resolution=0.00035,             # ~40 m working grid (windowed reads)
+    blend_level=0.0, blend_half_width=2.0, # smooth DEMNAS / BATNAS seam
 )
-edgefx = EdgeFx(geodata, h0=800.0, max_el=3200.0, dis=0.12, wl=60.0, grade=0.2)
-mesh = MeshGen(geodata, edgefx, max_iter=14, seed=42).generate()
-mesh.write_fort14("sunda_strait.fort.14")
-mesh.plot(save="sunda_strait_mesh.png")
+edgefx = EdgeFx(geodata, h0=60.0, max_el=3000.0, wl=60.0, dis=0.17, grade=0.2)
+mesh = MeshGen(geodata, edgefx, max_iter=16, seed=42).generate()
+
+mesh.smooth_bathymetry(max_rx0=0.25, max_iter=400)  # deterministic, boundary-safe rx0 limiter
+q = mesh.quality()
+print(q["min_angle_deg"], q["rx0"], q["cfl_dt"])    # min angle, Beckmann–Haidvogel rx0, CFL dt (s)
+
+ll = mesh.to_lonlat()
+ll.write_fort14("merak_anyer.fort.14")
+ll.write_ugrid("merak_anyer_ugrid.nc")
 ```
+
+`mesh.quality()` reports the Beckmann–Haidvogel topographic slope factor `rx0` (maximum and mean of `|h_i − h_j| / (h_i + h_j)` over wet edges), `cfl_dt = min(edge_length) / sqrt(g · H_max)`, and the usual angle/area/skewness statistics. `mesh.smooth_bathymetry(max_rx0=..., max_iter=..., preserve_boundary=False)` adjusts only wet-node `z` values using deterministic log-depth cyclic projections (dry nodes and mesh geometry are untouched) until `rx0 <= max_rx0`, returning `initial_rx0`, `final_rx0`, `iterations`, `converged`, and `max_change_m`.
+
+![Merak–Anyer DEMNAS/BATNAS topobathy mesh](docs/images/merak_anyer_demnas_mesh.png)
+
+*Merak–Anyer (northern Sunda Strait) DEMNAS + BATNAS topobathy mesh — 16,870 nodes, 31,053 elements, minimum angle 23.69°, median minimum angle 49.45°, `rx0 = 0.25` after deterministic smoothing, `CFL dt = 1.13 s`; full domain (a) and nearshore zoom (b).*
 
 ### Public data and showcase examples
 
@@ -171,9 +186,12 @@ python examples/fetch_public_data.py --region sunda_banten   # small fixture in 
 
 python examples/sunda_strait_mesh.py --resolution medium
 python examples/banten_coastal_mesh.py --resolution medium
+
+# High-resolution DEMNAS + BATNAS topobathy mesh from local tile sources:
+python examples/merak_anyer_demnas.py --demnas-dir /path/to/DEMNAS --batnas-dir /path/to/BATNAS
 ```
 
-The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWatch ERDDAP, local/remote SRTM15+ NetCDF, BATNAS GeoTIFF (clipped and vertically standardized), and OSM coastline ways via Overpass. Processed outputs are standardized to land GeoJSON plus north-up float32 bed-elevation GeoTIFF (metres, positive up). The repository commits only the small `sunda_banten` fixture (`tests/fixtures/`, ~50 KB) and the fetch script.
+The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWatch ERDDAP, local/remote SRTM15+ NetCDF, BATNAS GeoTIFF (clipped and vertically standardized), and OSM coastline ways via Overpass. Processed outputs are standardized to land GeoJSON plus north-up float32 bed-elevation GeoTIFF (metres, positive up). The Merak–Anyer DEMNAS example reads local DEMNAS tiles (or a VRT/glob) from `--demnas-dir`/`DEMNAS_DIR` and BATNAS from `--batnas-dir`/`BATNAS_DIR`. The repository commits only the small `sunda_banten` fixture (`tests/fixtures/`, ~50 KB), the fetch script, and showcase figures.
 
 ### Command-line tool
 
@@ -192,14 +210,16 @@ Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land po
 
 | Region | Resolution | h0 (m) | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (°) | Median min angle (°) | Mean quality | Valid |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Banten | coarse | 1500 | 2,902 | 5,214 | 0.124 | 42,034 | 161.6 | 21.16 | 49.51 | 0.948 | yes |
-| Banten | medium | 800 | 7,397 | 13,599 | 0.488 | 27,865 | 166.9 | 21.28 | 49.56 | 0.949 | yes |
-| Banten | high | 350 | 22,446 | 41,974 | 2.175 | 19,300 | 198.5 | 20.72 | 49.86 | 0.953 | yes |
-| Sunda Strait | coarse | 1500 | 4,359 | 7,736 | 0.237 | 32,574 | 162.5 | 21.54 | 49.10 | 0.945 | yes |
-| Sunda Strait | medium | 800 | 10,780 | 19,555 | 0.736 | 26,574 | 169.2 | 21.86 | 49.59 | 0.949 | yes |
-| Sunda Strait | high | 350 | 32,082 | 59,414 | 3.318 | 17,906 | 208.7 | 21.36 | 49.84 | 0.952 | yes |
+| Banten | coarse | 1500 | 2,903 | 5,220 | 0.137 | 38,013 | 197.7 | 21.16 | 49.54 | 0.948 | yes |
+| Banten | medium | 800 | 7,399 | 13,612 | 0.467 | 29,132 | 203.0 | 21.28 | 49.57 | 0.950 | yes |
+| Banten | high | 350 | 22,451 | 41,985 | 1.984 | 21,160 | 234.6 | 20.72 | 49.86 | 0.953 | yes |
+| Sunda Strait | coarse | 1500 | 4,361 | 7,743 | 0.226 | 34,253 | 199.2 | 21.24 | 49.17 | 0.945 | yes |
+| Sunda Strait | medium | 800 | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
+| Sunda Strait | high | 350 | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
 
-Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md).
+The high-resolution Merak–Anyer DEMNAS + BATNAS topobathy preset (49 DEMNAS tiles + 4 BATNAS sources windowed to a 0.00035° grid, 0 m contour domain, `h0 = 60 m` → `max_el = 3000 m`) produces 16,870 nodes and 31,053 elements: GeoData 3.80 s, MeshGen 1.65 s (18,797 elem/s), bathymetry smoothing 0.18 s, peak RSS 161.7 MB, minimum angle 23.69°, median minimum angle 49.45°, mean quality 0.949, `rx0 = 0.25`, `CFL dt = 1.13 s`, valid. Full record in [`benchmarks/results/topobathy_benchmarks.md`](benchmarks/results/topobathy_benchmarks.md).
+
+Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
 
 ![Benchmark runtime, throughput, and quality](docs/images/benchmark_plot.png)
 
@@ -222,10 +242,13 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - 100% strictly positive triangle signed areas (CCW orientation, no inverted or zero-area elements).
 - 2-manifold topology: every edge shared by 1 or 2 triangles, no duplicate vertices, no isolated nodes, closed watertight boundary loops.
 - Gradient-limited size functions: `|h_i − h_j| <= grade * distance_ij` across every adjacent grid edge.
-- Mainland/island boundary slivers removed deterministically; Sunda/Banten regression fixtures require `min_angle >= 20°`.
+- Mainland/island boundary slivers removed deterministically; crossing-safe boundary resampling drops sub-grid islands without creating self-intersecting rings; Sunda/Banten regression fixtures require `min_angle >= 20°` (Merak–Anyer topobathy preset reaches 23.7°).
+- `rx0` / `CFL dt` diagnostics and deterministic, boundary-safe `smooth_bathymetry` convergence (`rx0 <= max_rx0`, finite `cfl_dt > 0`, dry nodes and topology preserved) in Rust unit + `proptest` and `pytest`.
+- Windowed multi-tile, directory, glob, and VRT raster ingestion, topobathy smoothstep blending, and 0 m / +10 m contour-domain extraction in `tests/test_rasters.py` (validated on DEMNAS + BATNAS tiles).
 - Byte-for-byte deterministic output for a fixed seed.
 - Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
 - Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
+- Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries. (`meshio` 5.3.5 has no SMS 2DM reader, so `.2dm` is checked by a standalone strict parser in the test suite.)
 - CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).
 
 Run locally:
@@ -248,10 +271,10 @@ mypy python/oceanmesh_rs
 | `crates/oceanmesh-py` | `PyO3`/NumPy bindings (`oceanmesh_rs._core`) |
 | `crates/oceanmesh-cli` | `oceanmesh` CLI (`generate`, `info`, `validate`, `convert`) |
 | `python/oceanmesh_rs` | `GeoData`, `EdgeFx`, `MeshGen`, `Mesh`, plotting, exports |
-| `examples/` | Data fetch helper + Sunda Strait / Banten examples |
-| `benchmarks/` | Benchmark runner, recorded JSON/Markdown, plot |
+| `examples/` | Data fetch helper + Sunda Strait, Banten, and Merak–Anyer DEMNAS/BATNAS examples |
+| `benchmarks/` | Sunda/Banten + DEMNAS topobathy benchmark runners, recorded JSON/Markdown, comparison notes, plot |
 | `docs/API.md` | API reference and CLI config schema |
-| `tests/` | Python tests, property tests, small real fixture |
+| `tests/` | Python tests, property tests, third-party reader validation, small real fixture |
 | `.github/workflows/` | CI, cross-platform wheels, tagged releases |
 
 ## License and citations

@@ -285,6 +285,23 @@ class Mesh:
         x, y = transformer.transform(self.x, self.y)
         return self._with_nodes(np.column_stack([x, y]), dst.to_string())
 
+    def smooth_bathymetry(
+        self,
+        max_rx0: float = 0.2,
+        max_iter: int = 50,
+        preserve_boundary: bool = False,
+    ) -> dict[str, Any]:
+        """Deterministically smooth wet bathymetry to satisfy ``rx0 <= max_rx0``.
+
+        Only ``z`` values change; node coordinates, elements, and nodestrings
+        are untouched. Dry nodes (``z >= 0``) are preserved.
+        """
+        report = dict(
+            self._inner.smooth_bathymetry(float(max_rx0), int(max_iter), bool(preserve_boundary))
+        )
+        self._z = None
+        return report
+
     def interpolate_bathymetry(self, elevation: EdgeFx | _core.SizeGrid, fill: float = 0.0) -> None:
         if isinstance(elevation, EdgeFx):
             grid = elevation._elev_grid

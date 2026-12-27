@@ -377,12 +377,36 @@ fn edge_clear_in_ring(ring: &[Point], u: usize, v: usize) -> bool {
     true
 }
 
+fn merge_close_ring(pts: &mut Vec<Point>, local_h: &dyn Fn(Point) -> f64, min_vertices: usize) {
+    let mut progress = true;
+    while progress && pts.len() > min_vertices {
+        progress = false;
+        let mut i = 0;
+        while i < pts.len() && pts.len() > min_vertices {
+            let n = pts.len();
+            let prev = (i + n - 1) % n;
+            let next = (i + 1) % n;
+            let tol = 0.60 * local_h(pts[i]);
+            if pts[prev].distance(pts[i]) < tol
+                && pts[prev].distance(pts[next]) > 1e-9
+                && edge_clear_in_ring(pts, prev, next)
+            {
+                pts.remove(i);
+                progress = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 fn resample_ring(
     ring: &[Point],
     size: &dyn SizeFn,
     fallback: f64,
     min_size: f64,
     fill_factor: f64,
+    min_vertices: usize,
 ) -> Vec<Point> {
     let n_ring = ring.len();
     let mut sampled: Vec<Point> = Vec::new();
@@ -404,31 +428,8 @@ fn resample_ring(
 
     let local_h = |p: Point| sample_size(size, p, fallback, min_size) * fill_factor;
 
-    let merge_close = |pts: &mut Vec<Point>| {
-        let mut out: Vec<Point> = Vec::with_capacity(pts.len());
-        for &p in pts.iter() {
-            let tol = 0.60 * local_h(p);
-            if let Some(&last) = out.last() {
-                if last.distance(p) < tol {
-                    continue;
-                }
-            }
-            out.push(p);
-        }
-        while out.len() > 1 {
-            let first = out[0];
-            let last = *out.last().unwrap();
-            if first.distance(last) < 0.60 * local_h(first) {
-                out.pop();
-            } else {
-                break;
-            }
-        }
-        *pts = out;
-    };
-
     let mut merged = sampled;
-    merge_close(&mut merged);
+    merge_close_ring(&mut merged, &local_h, min_vertices);
     // Resolve sub-grid boundary self-approaches (pinches, needles, tiny
     // loops): whenever two non-adjacent boundary vertices are closer than
     // 20% of the local target spacing, shortcut the shorter arc between them.
@@ -483,9 +484,9 @@ fn resample_ring(
             break;
         };
         merged = next;
-        merge_close(&mut merged);
+        merge_close_ring(&mut merged, &local_h, min_vertices);
     }
-    merge_close(&mut merged);
+    merge_close_ring(&mut merged, &local_h, min_vertices);
     merged
 }
 
@@ -500,7 +501,7 @@ fn resample_boundary(
     let mut constraints: Vec<[usize; 2]> = Vec::new();
     let mut filter_polygons: Vec<Polygon> = Vec::with_capacity(domain.polygons.len());
     for poly in &domain.polygons {
-        let exterior = resample_ring(&poly.exterior, size, fallback, min_size, fill_factor);
+        let exterior = resample_ring(&poly.exterior, size, fallback, min_size, fill_factor, 3);
         if exterior.len() < 3 || !ring_is_simple(&exterior) {
             return Err(MeshError::Geometry(
                 "exterior boundary ring resampled to an invalid or self-intersecting ring".into(),
@@ -514,7 +515,9 @@ fn resample_boundary(
         insert_ring_segments(&mut proximity_tree, &exterior);
         let mut kept_holes: Vec<Vec<Point>> = Vec::new();
         for hole in &poly.holes {
-            let merged = resample_ring(hole, size, fallback, min_size, fill_factor);
+            // Holes may merge down to two vertices so sub-grid islands are
+            // dropped instead of leaving short-edge boundary slivers.
+            let merged = resample_ring(hole, size, fallback, min_size, fill_factor, 2);
             if merged.len() < 3 || !ring_is_simple(&merged) {
                 continue;
             }
@@ -940,6 +943,35 @@ mod tests {
             square(0.0, 0.0, 12_000.0),
             vec![square(4_000.0, 4_000.0, 4_000.0)],
         )])
+    }
+
+    #[test]
+    fn resample_ring_keeps_narrow_fjord_comb_simple() {
+        let h = 100.0;
+        let mut ring = vec![
+            Point::new(0.0, 0.0),
+            Point::new(2_000.0, 0.0),
+            Point::new(2_000.0, 2_000.0),
+        ];
+        let mut x = 1_960.0;
+        while x >= 40.0 {
+            ring.push(Point::new(x, 2_000.0));
+            ring.push(Point::new(x, 1_500.0));
+            ring.push(Point::new(x - 20.0, 1_500.0));
+            ring.push(Point::new(x - 20.0, 2_000.0));
+            x -= 40.0;
+        }
+        ring.push(Point::new(0.0, 2_000.0));
+        assert!(ring_is_simple(&ring));
+        let size = move |_p: Point| h;
+        let resampled = resample_ring(&ring, &size, h, h, 1.0, 3);
+        assert!(resampled.len() >= 3);
+        assert!(
+            ring_is_simple(&resampled),
+            "resampled comb ring self-intersects ({} vertices)",
+            resampled.len()
+        );
+        assert!(ring_area(&resampled) > 0.0);
     }
 
     #[test]

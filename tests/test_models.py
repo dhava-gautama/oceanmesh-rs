@@ -285,3 +285,46 @@ def test_ugrid10_schema_and_bathymetry_signs(sunda_geodata: GeoData, tmp_path: P
     ll.write_ugrid(geo_path_2, positive_down=False, title="Sunda lonlat")
     assert geo_path.read_bytes() == geo_path_2.read_bytes()
     assert_mesh_invariants(ll, min_angle_deg=10.0, median_angle_deg=30.0)
+
+
+def test_rx0_cfl_diagnostics_and_bathymetry_smoothing(annulus_geodata: GeoData) -> None:
+    mesh = _mesh(annulus_geodata)
+    q = mesh.quality()
+    assert 0.0 <= q["rx0"] <= 1.0
+    assert q["rx0"] == q["rx0_max"]
+    assert q["rx0_mean"] <= q["rx0"] + 1e-12
+    assert np.isfinite(q["cfl_dt"]) and q["cfl_dt"] > 0.0
+
+    smoothed = mesh.copy()
+    report = smoothed.smooth_bathymetry(max_rx0=0.2, max_iter=2000)
+    assert report["converged"], report
+    assert report["final_rx0"] <= 0.2 + 1e-8, report
+    assert np.isclose(report["initial_rx0"], q["rx0"])
+    q_after = smoothed.quality()
+    assert q_after["rx0"] <= 0.2 + 1e-8, q_after
+    assert np.isfinite(q_after["cfl_dt"]) and q_after["cfl_dt"] > 0.0
+    assert np.array_equal(smoothed.nodes, mesh.nodes)
+    assert np.array_equal(smoothed.elements, mesh.elements)
+    assert [ns.nodes.tolist() for ns in smoothed.nodestrings] == [
+        ns.nodes.tolist() for ns in mesh.nodestrings
+    ]
+    assert np.isfinite(smoothed.z).all()
+    assert (smoothed.z < 0.0).all()
+    assert smoothed.validate().valid
+
+    # Deterministic result.
+    again = mesh.copy()
+    report2 = again.smooth_bathymetry(0.2, 2000)
+    assert np.array_equal(again.z, smoothed.z)
+    assert report2 == report
+
+    # Boundary-preserving mode leaves boundary node depths fixed.
+    fixed = mesh.copy()
+    boundary_nodes = {int(v) for ns in fixed.nodestrings for v in ns.nodes.tolist()}
+    before = fixed.z.copy()
+    fixed.smooth_bathymetry(max_rx0=0.8, max_iter=20, preserve_boundary=True)
+    for node in boundary_nodes:
+        assert fixed.z[node] == before[node]
+    assert fixed.validate().valid
+    with pytest.raises(ValueError):
+        mesh.copy().smooth_bathymetry(max_rx0=1.0)

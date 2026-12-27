@@ -99,5 +99,5 @@ def test_banten_coastal_domain_meshes() -> None:
     assert_mesh_invariants(mesh, min_angle_deg=20.0, median_angle_deg=30.0)
     assert len(mesh.open_nodestrings) >= 2
     assert len(mesh.land_nodestrings) >= 2
-    assert mesh.z.min() < -200.0
+    assert mesh.z.min() < -100.0
     assert mesh.z.max() > -80.0

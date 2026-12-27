@@ -55,6 +55,9 @@ def assert_mesh_invariants(
     assert quality["mean_quality"] > 0.6, quality
     assert 0.0 <= quality["max_skewness"] <= 1.0, quality
     assert 0.0 <= quality["mean_skewness"] <= quality["max_skewness"] + 1e-12, quality
+    assert 0.0 <= quality["rx0"] <= 1.0, quality
+    assert quality["rx0"] == quality["rx0_max"]
+    assert np.isfinite(quality["cfl_dt"]) and quality["cfl_dt"] > 0.0, quality
 
 
 def assert_meshes_equal(a: Mesh, b: Mesh) -> None:

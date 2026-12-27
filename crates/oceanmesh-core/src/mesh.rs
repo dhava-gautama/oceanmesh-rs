@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rstar::{PointDistance, RTree, RTreeObject, AABB};
 
+use crate::error::MeshError;
 use crate::geometry::{
     closest_point_on_segment, min_angle_deg, point_segment_distance, signed_area,
     triangle_angles_deg, triangle_area, triangle_aspect_ratio, triangle_quality, BBox, Point,
@@ -113,6 +114,22 @@ pub struct QualityReport {
     pub max_skewness: f64,
     pub cfl_min: Option<f64>,
     pub cfl_max: Option<f64>,
+    /// Maximum Beckmann-Haidvogel topographic stiffness ratio over wet edges.
+    pub rx0: f64,
+    /// Mean Beckmann-Haidvogel stiffness ratio over wet edges.
+    pub rx0_mean: f64,
+    /// Minimum explicit gravity-wave CFL timestep over mesh edges (seconds).
+    pub cfl_dt: f64,
+}
+
+/// Summary returned by deterministic bathymetry smoothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BathymetrySmoothingReport {
+    pub iterations: usize,
+    pub initial_rx0: f64,
+    pub final_rx0: f64,
+    pub converged: bool,
+    pub max_change_m: f64,
 }
 
 /// Topology validation report.
@@ -231,6 +248,9 @@ impl Mesh {
                 max_skewness: f64::NAN,
                 cfl_min: None,
                 cfl_max: None,
+                rx0: f64::NAN,
+                rx0_mean: f64::NAN,
+                cfl_dt: f64::NAN,
             };
         }
         let mut min_area = f64::INFINITY;
@@ -289,6 +309,7 @@ impl Mesh {
         qualities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median_min_angle = median_sorted(&min_angles);
         let median_quality = median_sorted(&qualities);
+        let (rx0, rx0_mean, cfl_dt) = self.bathymetry_diagnostics();
 
         QualityReport {
             n_nodes: self.nodes.len(),
@@ -308,7 +329,183 @@ impl Mesh {
             max_skewness,
             cfl_min: dt.map(|_| cfl_min),
             cfl_max: dt.map(|_| cfl_max),
+            rx0,
+            rx0_mean,
+            cfl_dt,
         }
+    }
+
+    /// Sorted unique undirected edges of the triangulation.
+    fn mesh_edges(&self) -> Vec<(u32, u32)> {
+        let mut edges: Vec<(u32, u32)> = Vec::with_capacity(self.elements.len() * 3 / 2);
+        for tri in &self.elements {
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                edges.push(if u < v { (u, v) } else { (v, u) });
+            }
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        edges
+    }
+
+    /// Compute maximum/mean Beckmann-Haidvogel `rx0` stiffness ratio and the
+    /// explicit gravity-wave CFL timestep from mesh edges.
+    fn bathymetry_diagnostics(&self) -> (f64, f64, f64) {
+        let edges = self.mesh_edges();
+        let mut rx0_max = 0.0_f64;
+        let mut rx0_sum = 0.0_f64;
+        let mut wet_edges = 0usize;
+        let mut cfl_dt = f64::INFINITY;
+        for (a, b) in edges {
+            let ia = a as usize;
+            let ib = b as usize;
+            let za = self.z.get(ia).copied().unwrap_or(0.0);
+            let zb = self.z.get(ib).copied().unwrap_or(0.0);
+            let da = (-za).max(0.0);
+            let db = (-zb).max(0.0);
+            if da > 0.0 && db > 0.0 {
+                let ratio = (da - db).abs() / (da + db);
+                rx0_max = rx0_max.max(ratio);
+                rx0_sum += ratio;
+                wet_edges += 1;
+            }
+            let len = self.nodes[ia].distance(self.nodes[ib]);
+            let depth_floor = (0.5 * (da + db)).max(1.0);
+            let dt_limit = len / (9.807 * depth_floor).sqrt();
+            cfl_dt = cfl_dt.min(dt_limit);
+        }
+        let rx0_mean = if wet_edges > 0 {
+            rx0_sum / wet_edges as f64
+        } else {
+            0.0
+        };
+        let cfl_dt = if cfl_dt.is_finite() { cfl_dt } else { 0.0 };
+        (rx0_max, rx0_mean, cfl_dt)
+    }
+
+    /// Deterministically smooth wet bathymetry in log-depth space until the
+    /// Beckmann-Haidvogel stiffness ratio is at most `max_rx0`.
+    ///
+    /// Node coordinates, elements, nodestrings, and topology are unchanged.
+    /// Dry nodes (`z >= 0`) remain untouched; depths are kept positive with a
+    /// 1 mm floor. Boundary nodes move unless `smooth_bathymetry_with_boundary`
+    /// is called with `preserve_boundary = true`.
+    pub fn smooth_bathymetry(
+        &mut self,
+        max_rx0: f64,
+        max_iter: usize,
+    ) -> Result<BathymetrySmoothingReport, MeshError> {
+        self.smooth_bathymetry_with_boundary(max_rx0, max_iter, false)
+    }
+
+    /// Bathymetry smoothing with optional fixed boundary-node depths.
+    pub fn smooth_bathymetry_with_boundary(
+        &mut self,
+        max_rx0: f64,
+        max_iter: usize,
+        preserve_boundary: bool,
+    ) -> Result<BathymetrySmoothingReport, MeshError> {
+        if !(max_rx0.is_finite() && (0.0..1.0).contains(&max_rx0)) {
+            return Err(MeshError::InvalidInput(
+                "max_rx0 must satisfy 0 <= max_rx0 < 1".into(),
+            ));
+        }
+        if self.nodes.len() != self.z.len() {
+            return Err(MeshError::InvalidInput(
+                "mesh nodes and z arrays differ in length".into(),
+            ));
+        }
+        if self.z.iter().any(|v| !v.is_finite()) {
+            return Err(MeshError::InvalidInput(
+                "bathymetry contains non-finite values".into(),
+            ));
+        }
+        let edges = self.mesh_edges();
+        let boundary = if preserve_boundary {
+            self.boundary_vertex_set()
+        } else {
+            BTreeSet::new()
+        };
+        let wet: Vec<bool> = self.z.iter().map(|&zv| zv < 0.0).collect();
+        let mut u: Vec<f64> = self
+            .z
+            .iter()
+            .map(|&zv| {
+                if zv < 0.0 {
+                    (-zv).max(1e-3).ln()
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
+        let limit = ((1.0 + max_rx0) / (1.0 - max_rx0)).ln();
+        let rx0_from_u = |u: &[f64], edges: &[(u32, u32)]| -> (f64, f64) {
+            let mut mx = 0.0_f64;
+            let mut sum = 0.0_f64;
+            let mut count = 0usize;
+            for &(a, b) in edges {
+                let ia = a as usize;
+                let ib = b as usize;
+                if !wet[ia] || !wet[ib] {
+                    continue;
+                }
+                let ratio = (0.5 * (u[ia] - u[ib])).abs().tanh();
+                mx = mx.max(ratio);
+                sum += ratio;
+                count += 1;
+            }
+            (mx, if count > 0 { sum / count as f64 } else { 0.0 })
+        };
+        let (initial_rx0, _) = rx0_from_u(&u, &edges);
+        let mut current_rx0 = initial_rx0;
+        let mut iterations = 0usize;
+        let mut changed_nodes = vec![false; self.nodes.len()];
+        let tol = 1.0e-12;
+        while current_rx0 > max_rx0 + tol && iterations < max_iter {
+            iterations += 1;
+            let mut changed = false;
+            for &(a, b) in &edges {
+                let ia = a as usize;
+                let ib = b as usize;
+                if !wet[ia] || !wet[ib] {
+                    continue;
+                }
+                if preserve_boundary && (boundary.contains(&a) || boundary.contains(&b)) {
+                    continue;
+                }
+                let diff = u[ia] - u[ib];
+                let excess = diff.abs() - limit;
+                if excess > tol {
+                    let shift = 0.5 * excess.copysign(diff);
+                    u[ia] -= shift;
+                    u[ib] += shift;
+                    changed_nodes[ia] = true;
+                    changed_nodes[ib] = true;
+                    changed = true;
+                }
+            }
+            current_rx0 = rx0_from_u(&u, &edges).0;
+            if !changed {
+                break;
+            }
+        }
+        let mut max_change_m = 0.0_f64;
+        for (i, value) in u.iter().enumerate() {
+            if wet[i] && changed_nodes[i] {
+                let new_z = -value.exp();
+                max_change_m = max_change_m.max((new_z - self.z[i]).abs());
+                self.z[i] = new_z;
+            }
+        }
+        // Recompute from z so the report matches quality().rx0 bit-for-bit.
+        let final_rx0 = self.bathymetry_diagnostics().0;
+        Ok(BathymetrySmoothingReport {
+            iterations,
+            initial_rx0,
+            final_rx0,
+            converged: final_rx0 <= max_rx0 + 1.0e-9,
+            max_change_m,
+        })
     }
 
     /// Run the topology and quality cleanup pipeline.
@@ -1272,5 +1469,88 @@ mod tests {
         assert!((q.min_angle_deg - 60.0).abs() < 1e-9);
         assert!((q.mean_quality - 1.0).abs() < 1e-12);
         assert!(q.cfl_min.unwrap() > 0.0);
+    }
+    #[test]
+    fn rx0_cfl_diagnostics_and_bathymetry_smoothing() {
+        let mut nodes = Vec::new();
+        for iy in 0..5 {
+            for ix in 0..5 {
+                nodes.push(Point::new(ix as f64 * 100.0, iy as f64 * 100.0));
+            }
+        }
+        let mut elements = Vec::new();
+        for iy in 0..4 {
+            for ix in 0..4 {
+                let a = (iy * 5 + ix) as u32;
+                let b = a + 1;
+                let c = a + 5;
+                let d = c + 1;
+                elements.push([a, b, d]);
+                elements.push([a, d, c]);
+            }
+        }
+        let z: Vec<f64> = (0..25)
+            .map(|idx| {
+                let ix = idx % 5;
+                let iy = idx / 5;
+                let mut depth = 2.0 + 3.0 * ix as f64 + 4.0 * iy as f64;
+                if ix == 2 && iy == 2 {
+                    depth = 120.0;
+                }
+                -depth
+            })
+            .collect();
+        let mut mesh = Mesh::new("steep", nodes, z, elements).unwrap();
+        let q = mesh.quality(None);
+        assert!(q.rx0 > 0.5, "expected steep rx0, got {}", q.rx0);
+        assert!(q.rx0_mean >= 0.0 && q.rx0_mean <= q.rx0);
+        assert!(q.cfl_dt.is_finite() && q.cfl_dt > 0.0);
+        let nodes_before = mesh.nodes.clone();
+        let elems_before = mesh.elements.clone();
+        let original_z = mesh.z.clone();
+
+        let report = mesh.smooth_bathymetry(0.2, 500).unwrap();
+        assert!(report.converged, "{report:?}");
+        assert!(report.final_rx0 <= 0.2 + 1e-8, "{report:?}");
+        assert!(report.initial_rx0 > 0.5);
+        assert!(report.iterations > 0);
+        let after = mesh.quality(None);
+        assert!(after.rx0 <= 0.2 + 1e-8, "rx0={}", after.rx0);
+        assert!(after.cfl_dt.is_finite() && after.cfl_dt > 0.0);
+        assert_eq!(mesh.nodes, nodes_before);
+        assert_eq!(mesh.elements, elems_before);
+        assert!(mesh.z.iter().all(|zv| zv.is_finite() && *zv < 0.0));
+        assert!(mesh.validate().is_valid());
+
+        // Fixed-seed/deterministic z values.
+        let mut again = Mesh::new(
+            "steep",
+            nodes_before.clone(),
+            original_z.clone(),
+            elems_before.clone(),
+        )
+        .unwrap();
+        let report2 = again.smooth_bathymetry(0.2, 500).unwrap();
+        assert_eq!(again.z, mesh.z);
+        assert_eq!(report2, report);
+
+        // Boundary-preserving mode leaves boundary depths untouched.
+        let mut fixed = Mesh::new("steep", nodes_before, original_z, elems_before).unwrap();
+        let boundary = fixed.boundary_vertex_set();
+        fixed
+            .smooth_bathymetry_with_boundary(0.8, 20, true)
+            .unwrap();
+        assert_eq!(fixed.nodes, mesh.nodes);
+        for idx in boundary {
+            assert_eq!(fixed.z[idx as usize], -{
+                let ix = idx as usize % 5;
+                let iy = idx as usize / 5;
+                let mut depth = 2.0 + 3.0 * ix as f64 + 4.0 * iy as f64;
+                if ix == 2 && iy == 2 {
+                    depth = 120.0;
+                }
+                depth
+            });
+        }
     }
 }

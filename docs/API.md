@@ -20,8 +20,18 @@ from oceanmesh_rs import (
 GeoData.from_files(
     bbox,                      # (lon_min, lat_min, lon_max, lat_max)
     land_path=None,            # polygon vector file readable by pyogrio/geopandas
-    bathy_path=None,           # bed-elevation GeoTIFF (m, +up unless depth_positive_down)
+    bathy_path=None,           # offshore bathymetry raster (m, +up unless depth_positive_down)
     *,
+    topo_path=None,            # high-res topo/topobathy raster (GeoTIFF, dir, glob, list, .vrt)
+    contour_level=None,        # if set, water/inundation domain = blended elevation <= contour_level
+    topo_positive_down=False,
+    topo_scale=1.0,
+    topo_offset=0.0,
+    raster_resolution=None,    # working grid spacing in degrees; auto <= max_raster_pixels
+    max_raster_pixels=4_000_000,
+    blend_level=0.0,           # topobathy smoothstep centre (m elevation)
+    blend_half_width=2.0,      # topobathy smoothstep half-width (m)
+    contour_min_area=0.0,      # drop contour polygons smaller than this lon/lat area (deg²)
     open_boundaries=None,      # explicit lon/lat polylines; default = water bbox edges
     projection=None,           # pyproj CRS; default local stereographic
     depth_positive_down=False,
@@ -43,6 +53,8 @@ GeoData.from_planar(
 ) -> GeoData
 ```
 
+``bathy_path`` and ``topo_path`` accept a single GeoTIFF/VRT, a directory of tiles, a glob, or a list of paths. Reads are windowed per tile with overview decimation; coarser sources fill the grid first and finer sources overwrite overlaps (for example DEMNAS over BATNAS in the intertidal/nearshore band). When ``contour_level`` is set, ``land_path`` is not used and the domain is extracted as the region where the blended elevation is ``<= contour_level`` (``0.0`` m for shoreline/port domains, ``+10.0`` m for overland wetting/drying). ``topo_path`` blends smoothly into ``bathy_path`` over ``blend_level ± blend_half_width``; nodata in either source falls back to the other.
+
 Properties and methods:
 
 | Member | Description |
@@ -53,11 +65,39 @@ Properties and methods:
 | `polygons_m` | list of `(exterior, holes)` arrays in metres |
 | `open_boundaries_m` | list of open-boundary polylines in metres |
 | `polygons_flat`, `open_boundaries_flat` | flattened Python lists for the Rust boundary |
-| `has_elevation` | whether source bathymetry is attached |
+| `has_elevation` | whether source elevation/bathymetry is attached |
+| `contour_level` | elevation contour used for the domain, or `None` for land-polygon domains |
+| `raster_resolution_deg` | working raster grid spacing in degrees, or `None` for vector-only domains |
 | `to_metric(points_lonlat)`, `to_lonlat(points_m)` | coordinate conversion |
 | `sample_elevation(points_m, fill=np.nan)` | bilinear bed-elevation sample |
 | `elevation_grid(grid)` | resample elevation onto a `_core.SizeGrid` |
 | `from_arrays(...)` | alias for `from_planar` |
+
+## Raster ingestion (`oceanmesh_rs.rasters`)
+
+Windowed multi-tile, directory, glob, list, and VRT reading is implemented in Python with `rasterio` (GDAL stays in the Python layer; `oceanmesh-core` stays pure Rust).
+
+```python
+from oceanmesh_rs.rasters import (
+    RasterMosaic,
+    blend_topobathy,
+    contour_water_geometry,
+    normalize_raster_sources,
+    read_raster_mosaic,
+    source_min_resolution_deg,
+)
+```
+
+| Function | Description |
+| --- | --- |
+| `normalize_raster_sources(source)` | Accept a single file, `.vrt`, directory of `.tif`/`.tiff`/`.vrt`, glob, or list/tuple/set of them; returns sorted resolved paths. |
+| `source_min_resolution_deg(source)` | Smallest pixel size (degrees) across source tiles. |
+| `read_raster_mosaic(source, bbox, *, target_resolution=None, max_pixels=4_000_000, band=1, positive_down=False, scale=1.0, offset=0.0, resampling="average")` | Read a north-up lon/lat mosaic for `bbox` using per-tile `rasterio.windows.from_bounds` reads and `out_shape` decimation (GDAL overviews when present). Auto resolution is `max(sqrt(area / max_pixels), min_source_res)`. COG/GeoTIFF files with missing CRS are treated as EPSG:4326 when bounds look geographic; other CRSs are warped to EPSG:4326. Returns a `RasterMosaic`. |
+| `RasterMosaic` | Dataclass with `values` (float64, NaN nodata, shape `(ny, nx)`), `bounds`, `transform`, `resolution`, `crs`, source basenames, and `decimation`. |
+| `blend_topobathy(topo, bathy, *, blend_level=0.0, blend_half_width=2.0)` | Smoothstep blend of a topographic mosaic with offshore bathymetry on the same grid; nodata falls back to the other source. |
+| `contour_water_geometry(mosaic, contour_level, bbox, *, simplify_tolerance=0.0, min_area=0.0)` | Return a lon/lat water/inundation polygon (or multipolygon) where `values <= contour_level`, clipped to `bbox`, with optional simplification and small-polygon filtering. |
+
+`rasterio` reads are bounded to the requested `bbox`; combined with `max_raster_pixels` (default 4 million) and the explicit `raster_resolution` argument in `GeoData.from_files`, multi-gigabyte DEM tile collections stay within a few hundred MB of RAM. See `examples/merak_anyer_demnas.py` and `tests/test_rasters.py`.
 
 ## EdgeFx
 
@@ -153,10 +193,11 @@ Generation stages:
 | `boundary_loops()` | list of ordered boundary loops |
 | `n_nodes`, `n_elements`, `title` | mesh metadata (`title` is settable) |
 | `total_area()` | sum of triangle areas (m²) |
-| `quality(dt=None)` | dict: area stats, min/median/mean angles, min/median/mean quality, max aspect ratio, mean/max skewness, optional CFL min/max |
+| `quality(dt=None)` | dict: area stats, min/median/mean angles, min/median/mean quality, max aspect ratio, mean/max skewness, `rx0`/`rx0_max`/`rx0_mean` (Beckmann–Haidvogel slope factor over wet edges), `cfl_dt` (gravity-wave CFL timestep, s), optional CFL min/max when `dt` is given |
 | `validate()` | `ValidationReport(valid, errors, n_boundary_edges, n_boundary_loops, n_components)` |
 | `orient_ccw()` | fix clockwise triangles in place |
 | `cleanup(smoothing_iterations=8, fix_low_valence=True, flip_slivers=True)` | cleanup report dict |
+| `smooth_bathymetry(max_rx0=0.2, max_iter=50, preserve_boundary=False)` | deterministic wet-node smoothing of `z` until `rx0 <= max_rx0`; returns `{"iterations", "initial_rx0", "final_rx0", "converged", "max_change_m"}` |
 | `interpolate_bathymetry(edgefx_or_grid, fill=0.0)` | Rust-side interpolation from an elevation grid |
 | `sample_bathymetry(geodata=None, fill=np.nan)` | sample source raster at mesh nodes |
 | `assign_nodestrings(open_boundaries=None)` | re-tag boundary nodestrings |
@@ -176,6 +217,20 @@ Generation stages:
 | `write_ww3_obc(path)` | WAVEWATCH III `UGOBCFILE` open-boundary node lines |
 | `to_xarray()`, `to_geodataframe(lonlat=True)`, `to_geojson(...)`, `to_geopackage(...)` | export helpers |
 | `plot(...)`, `plot_quality(...)` | matplotlib diagnostics |
+
+### Bathymetry conditioning and stability diagnostics
+
+`mesh.quality()` reports two solver-stability diagnostics in addition to geometric quality:
+
+- `rx0` (same value as `rx0_max`): Beckmann–Haidvogel topographic slope factor over edges whose two nodes are wet (`z < 0`), `max |h_i − h_j| / (h_i + h_j)` with `h = -z`; `rx0_mean` is the edge mean.
+- `cfl_dt`: explicit gravity-wave timestep `min(edge_length) / sqrt(9.807 · max(mean_wet_depth, 1.0))` across all mesh edges (seconds); always finite and positive.
+
+`mesh.smooth_bathymetry(max_rx0=0.2, max_iter=50, preserve_boundary=False)` reduces steep continental-slope/nearshore bathymetry jumps deterministically without touching node coordinates, elements, or nodestrings:
+
+- wet edges are projected pairwise in log-depth space (`|ln h_i − ln h_j| <= ln((1 + r)/(1 − r))`, `r = max_rx0`) in cyclic sweeps;
+- dry nodes (`z >= 0`) are preserved; `preserve_boundary=True` pins boundary-node depths;
+- only nodes whose `z` actually changed are written back, keeping fixed boundary values exact;
+- returns `iterations`, `initial_rx0`, `final_rx0`, `converged`, and `max_change_m`.
 
 ### Coordinate and bathymetry sign conventions
 
@@ -299,6 +354,18 @@ holes = [ [ [4000.0, 4000.0], [8000.0, 4000.0], [8000.0, 8000.0], [4000.0, 8000.
 ```
 
 Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, min/median angles, and mean quality.
+
+## Verification and benchmarks
+
+- `tests/test_third_party_readers.py` validates exports with independent readers rather than only self-round-trips:
+  - CF/UGRID 1.0 `.nc` is parsed and topology-checked by `xugrid` (node/face/edge counts, connectivities, face areas, exterior boundary edges, CRS, depth/bathymetry signs) and by `uxarray` when installed.
+  - Gmsh 2.2 `.msh` is read by `meshio` (points + bed elevation, triangle/line blocks, physical group ids and per-line boundary tags).
+  - SMS `.2dm` is validated by a standalone strict parser in the test suite (`meshio` 5.3.5 does not implement an SMS 2DM reader): counts, 1-based indices, 2-manifold edges, authoritative bed elevation, and signed open-boundary nodestrings.
+  - ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM (`_grd.dat`/`_dep.dat`/`_obc.dat`), MIKE 21 `.mesh`, Triangle `.node`/`.ele`, WW3 `.obc`, and SWAN boundary exports are checked against independent header/index/sign/boundary-tag assertions.
+- Benchmark runners and recorded results live in [`benchmarks/`](../benchmarks/):
+  - `benchmarks/run_benchmarks.py` — Sunda Strait / Banten at coarse/medium/high resolution (wall time, throughput, peak RSS, quality).
+  - `benchmarks/run_topobathy_benchmark.py` — Merak–Anyer high-resolution DEMNAS + BATNAS topobathy preset (windowed tiles, smoothing, `rx0`, `CFL dt`).
+  - `benchmarks/results/benchmarks.{json,md}`, `topobathy_benchmarks.{json,md}`, `benchmark_plot.png`, and `comparison.md` (isolated `CHLNDDEV/oceanmesh` install attempt and environment friction).
 
 ## License
 

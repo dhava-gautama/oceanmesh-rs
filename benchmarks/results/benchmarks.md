@@ -1,6 +1,6 @@
 # oceanmesh-rs benchmark results
 
-Generated: 2026-12-27T00:51:58Z
+Generated: 2026-12-27T05:57:01Z
 
 - OS kernel: `Linux 6.6.114.1-microsoft-standard-WSL2` (x86_64)
 - CPU: `AMD Ryzen 7 8700F 8-Core Processor` (8 logical vCPUs)
@@ -12,12 +12,12 @@ Generated: 2026-12-27T00:51:58Z
 
 | Region | Resolution | h0 (m) | Data | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (deg) | Median min angle (deg) | Mean quality | Valid |
 | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| banten | coarse | 1500 | full | 2,902 | 5,214 | 0.124 | 42,034 | 161.6 | 21.16 | 49.51 | 0.948 | yes |
-| banten | medium | 800 | full | 7,397 | 13,599 | 0.488 | 27,865 | 166.9 | 21.28 | 49.56 | 0.949 | yes |
-| banten | high | 350 | full | 22,446 | 41,974 | 2.175 | 19,300 | 198.5 | 20.72 | 49.86 | 0.953 | yes |
-| sunda | coarse | 1500 | full | 4,359 | 7,736 | 0.237 | 32,574 | 162.5 | 21.54 | 49.10 | 0.945 | yes |
-| sunda | medium | 800 | full | 10,780 | 19,555 | 0.736 | 26,574 | 169.2 | 21.86 | 49.59 | 0.949 | yes |
-| sunda | high | 350 | full | 32,082 | 59,414 | 3.318 | 17,906 | 208.7 | 21.36 | 49.84 | 0.952 | yes |
+| banten | coarse | 1500 | full | 2,903 | 5,220 | 0.137 | 38,013 | 197.7 | 21.16 | 49.54 | 0.948 | yes |
+| banten | medium | 800 | full | 7,399 | 13,612 | 0.467 | 29,132 | 203.0 | 21.28 | 49.57 | 0.950 | yes |
+| banten | high | 350 | full | 22,451 | 41,985 | 1.984 | 21,160 | 234.6 | 20.72 | 49.86 | 0.953 | yes |
+| sunda | coarse | 1500 | full | 4,361 | 7,743 | 0.226 | 34,253 | 199.2 | 21.24 | 49.17 | 0.945 | yes |
+| sunda | medium | 800 | full | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
+| sunda | high | 350 | full | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
 
 Notes:
 

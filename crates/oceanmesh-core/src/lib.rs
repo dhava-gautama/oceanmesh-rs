@@ -23,7 +23,8 @@ pub use geometry::{
 pub use gradient::{limgrad_graph, limgrad_grid, limgrad_grid_field};
 pub use io::{read_mesh, write_mesh, MeshFormat};
 pub use mesh::{
-    BoundaryTag, CleanupParams, CleanupReport, Mesh, Nodestring, QualityReport, ValidationReport,
+    BathymetrySmoothingReport, BoundaryTag, CleanupParams, CleanupReport, Mesh, Nodestring,
+    QualityReport, ValidationReport,
 };
 pub use mesher::{generate_mesh, MeshGen, MeshGenParams};
 pub use sizing::{

@@ -6,6 +6,7 @@ use oceanmesh_core::gradient::limgrad_grid;
 use oceanmesh_core::io::{fort14, gr3, twodm};
 use oceanmesh_core::mesher::{generate_mesh, MeshGenParams};
 use oceanmesh_core::sizing::{shoreline_distance_size, SizeGrid};
+use oceanmesh_core::Mesh;
 use proptest::prelude::*;
 
 fn square(x0: f64, y0: f64, s: f64) -> Vec<Point> {
@@ -164,5 +165,65 @@ proptest! {
         prop_assert_eq!(&mesh.z, &back.z);
         prop_assert_eq!(&mesh.elements, &back.elements);
         prop_assert_eq!(&mesh.nodestrings, &back.nodestrings);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(6))]
+
+    #[test]
+    fn bathymetry_smoothing_meets_rx0_and_is_deterministic(
+        seed in 1u64..10_000,
+        depth_scale in 1.0f64..100.0,
+    ) {
+        let nx = 6usize;
+        let ny = 5usize;
+        let mut nodes = Vec::new();
+        for iy in 0..ny {
+            for ix in 0..nx {
+                nodes.push(Point::new((ix as f64) * 100.0, (iy as f64) * 100.0));
+            }
+        }
+        let mut elements = Vec::new();
+        for iy in 0..ny - 1 {
+            for ix in 0..nx - 1 {
+                let a = (iy * nx + ix) as u32;
+                let b = a + 1;
+                let c = a + nx as u32;
+                let d = c + 1;
+                elements.push([a, b, d]);
+                elements.push([a, d, c]);
+            }
+        }
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let z: Vec<f64> = (0..nx * ny)
+            .map(|_| -(0.5 + depth_scale * (1.0 + 6.0 * next())))
+            .collect();
+        let mut mesh = Mesh::new("prop", nodes, z.clone(), elements).unwrap();
+        let cfl = mesh.quality(None).cfl_dt;
+        prop_assert!(cfl.is_finite() && cfl > 0.0);
+
+        let base_nodes = mesh.nodes.clone();
+        let base_elements = mesh.elements.clone();
+        let report = mesh.smooth_bathymetry(0.25, 2000).unwrap();
+        prop_assert!(report.converged, "report={report:?}");
+        let q = mesh.quality(None);
+        prop_assert!(q.rx0 <= 0.25 + 1e-8, "rx0={}", q.rx0);
+        prop_assert!(q.cfl_dt.is_finite() && q.cfl_dt > 0.0);
+        prop_assert_eq!(&mesh.nodes, &base_nodes);
+        prop_assert_eq!(&mesh.elements, &base_elements);
+        prop_assert!(mesh.z.iter().all(|v| v.is_finite() && *v < 0.0));
+        prop_assert!(mesh.validate().is_valid());
+
+        let mut again = Mesh::new("prop", base_nodes, z, base_elements).unwrap();
+        let report2 = again.smooth_bathymetry(0.25, 2000).unwrap();
+        prop_assert_eq!(&again.z, &mesh.z);
+        prop_assert_eq!(report2, report);
     }
 }

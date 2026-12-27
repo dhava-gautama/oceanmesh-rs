@@ -621,6 +621,31 @@ impl PyMesh {
         dict.set_item("max_skewness", q.max_skewness)?;
         dict.set_item("cfl_min", q.cfl_min)?;
         dict.set_item("cfl_max", q.cfl_max)?;
+        dict.set_item("rx0", q.rx0)?;
+        dict.set_item("rx0_max", q.rx0)?;
+        dict.set_item("rx0_mean", q.rx0_mean)?;
+        dict.set_item("cfl_dt", q.cfl_dt)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (max_rx0=0.2, max_iter=50, preserve_boundary=false))]
+    fn smooth_bathymetry<'py>(
+        &mut self,
+        py: Python<'py>,
+        max_rx0: f64,
+        max_iter: usize,
+        preserve_boundary: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let report = self
+            .inner
+            .smooth_bathymetry_with_boundary(max_rx0, max_iter, preserve_boundary)
+            .map_err(to_py)?;
+        let dict = PyDict::new(py);
+        dict.set_item("iterations", report.iterations)?;
+        dict.set_item("initial_rx0", report.initial_rx0)?;
+        dict.set_item("final_rx0", report.final_rx0)?;
+        dict.set_item("converged", report.converged)?;
+        dict.set_item("max_change_m", report.max_change_m)?;
         Ok(dict)
     }
 }

@@ -7,12 +7,18 @@ numerics run in the Rust extension on a local metric projection.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from . import _core
+from .rasters import (
+    blend_topobathy,
+    contour_water_geometry,
+    normalize_raster_sources,
+    read_raster_mosaic,
+    source_min_resolution_deg,
+)
 
 PolygonSpec = tuple[np.ndarray, list[np.ndarray]]
 Bounds = tuple[float, float, float, float]
@@ -201,6 +207,8 @@ class GeoData:
         to_metric: Any = None,
         to_lonlat: Any = None,
         elevation_pixel_centers: bool = True,
+        contour_level: float | None = None,
+        raster_resolution_deg: float | None = None,
     ) -> None:
         if not polygons_m:
             raise ValueError("water domain requires at least one polygon")
@@ -216,6 +224,8 @@ class GeoData:
         self._elevation_pixel_centers = elevation_pixel_centers
         self._to_metric = to_metric
         self._to_lonlat = to_lonlat
+        self.contour_level = contour_level
+        self.raster_resolution_deg = raster_resolution_deg
 
     @property
     def bounds(self) -> Bounds:
@@ -333,9 +343,19 @@ class GeoData:
     def from_files(
         cls,
         bbox: tuple[float, float, float, float],
-        land_path: str | Path | None = None,
-        bathy_path: str | Path | None = None,
+        land_path: Any = None,
+        bathy_path: Any = None,
         *,
+        topo_path: Any = None,
+        contour_level: float | None = None,
+        topo_positive_down: bool = False,
+        topo_scale: float = 1.0,
+        topo_offset: float = 0.0,
+        raster_resolution: float | None = None,
+        max_raster_pixels: int = 4_000_000,
+        blend_level: float = 0.0,
+        blend_half_width: float = 2.0,
+        contour_min_area: float = 0.0,
         open_boundaries: list[Any] | None = None,
         projection: str | None = None,
         depth_positive_down: bool = False,
@@ -345,19 +365,43 @@ class GeoData:
         bathy_offset: float = 0.0,
         pinch_buffer: float = 1e-7,
     ) -> GeoData:
-        """Build a coastal domain from land polygons and a GeoTIFF bathymetry grid.
+        """Build a coastal domain from land polygons and/or geospatial rasters.
 
         Parameters
         ----------
         bbox:
             Geographic bounding box ``(lon_min, lat_min, lon_max, lat_max)``.
         land_path:
-            Vector file readable by pyogrio/geopandas containing land polygons
-            (e.g. a GSHHG land layer clipped to the region, or a GeoPackage).
+            Optional vector file readable by pyogrio/geopandas containing land
+            polygons (e.g. a GSHHG land layer clipped to the region). Not used
+            when ``contour_level`` defines the domain.
         bathy_path:
-            GeoTIFF of bed elevation (metres, positive up) such as GEBCO,
-            SRTM15+ or BATNAS output. Set ``depth_positive_down=True`` for
-            depth-positive products.
+            Offshore bathymetry/elevation raster source: a GeoTIFF, a VRT, a
+            glob/directory of tiles, or a list of tile paths (GEBCO, SRTM15+,
+            BATNAS, ...). Elevation is positive up unless
+            ``depth_positive_down=True``.
+        topo_path:
+            Optional high-resolution topographic/topobathy raster source
+            (e.g. DEMNAS tiles/VRT). Accepts the same source types as
+            ``bathy_path`` and is read windowed with overview decimation.
+        contour_level:
+            If set, extract the water/inundation domain as the region with
+            blended elevation ``<= contour_level`` (for example ``0.0`` for a
+            port/breakwater shoreline or ``+10.0`` for an overland
+            wetting/drying mesh). Replaces land-polygon domain construction.
+        topo_positive_down, topo_scale, topo_offset:
+            Sign/scale adjustments for ``topo_path``.
+        raster_resolution:
+            Optional target raster grid spacing in degrees. When omitted, a
+            grid bounded by ``max_raster_pixels`` is chosen automatically,
+            never finer than the finest input source.
+        max_raster_pixels:
+            Memory guard for the decimated mosaic (default 4 million pixels).
+        blend_level, blend_half_width:
+            Smoothstep topobathy blend around ``blend_level`` metres elevation
+            (topographic data dominates above, bathymetry below).
+        contour_min_area:
+            Drop contour polygons smaller than this lon/lat area (degrees²).
         open_boundaries:
             Optional explicit open-boundary polylines in lon/lat. By default,
             water-domain segments lying on the bounding-box edges are used.
@@ -366,9 +410,6 @@ class GeoData:
             centred on ``bbox``.
         """
         try:
-            import pyogrio
-            import rasterio
-            import rasterio.windows
             import shapely
             from pyproj import CRS, Transformer
             from shapely.geometry import LineString, MultiLineString, box
@@ -382,26 +423,107 @@ class GeoData:
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("bbox must be (lon_min, lat_min, lon_max, lat_max)")
         bbox_poly = box(lon_min, lat_min, lon_max, lat_max)
+        bbox_f = (lon_min, lat_min, lon_max, lat_max)
 
-        water = bbox_poly
-        if land_path is not None:
-            gdf = pyogrio.read_dataframe(str(land_path), bbox=bbox)
-            if len(gdf) > 0:
-                geoms = shapely.make_valid(gdf.geometry.values)
-                clipped = [shapely.intersection(g, bbox_poly) for g in geoms]
-                land = unary_union([g for g in clipped if not g.is_empty])
-                if pinch_buffer > 0.0 and not land.is_empty:
-                    # Expand land by a tiny amount (default ~1 cm) so islands
-                    # that touch the bbox or each other at a single vertex carve
-                    # a clean notch instead of a pinched water boundary.
-                    land = land.buffer(pinch_buffer, join_style=2)
-                water = bbox_poly.difference(land)
-        if simplify_tolerance > 0.0:
-            water = water.simplify(simplify_tolerance, preserve_topology=True)
-        water = shapely.make_valid(water)
+        has_bathy = bathy_path is not None
+        has_topo = topo_path is not None
+        if contour_level is not None and not (has_bathy or has_topo):
+            raise ValueError("contour_level requires topo_path and/or bathy_path raster")
+
+        mosaic = None
+        grid_resolution: float | None = None
+        if has_bathy or has_topo:
+            if raster_resolution is None:
+                all_sources: list[Any] = []
+                if has_bathy:
+                    all_sources.extend(normalize_raster_sources(bathy_path))
+                if has_topo:
+                    all_sources.extend(normalize_raster_sources(topo_path))
+                min_source_res = source_min_resolution_deg(all_sources)
+                auto_res = float(
+                    np.sqrt((lon_max - lon_min) * (lat_max - lat_min) / float(max_raster_pixels))
+                )
+                grid_resolution = max(auto_res, min_source_res)
+            else:
+                grid_resolution = float(raster_resolution)
+                if not np.isfinite(grid_resolution) or grid_resolution <= 0.0:
+                    raise ValueError("raster_resolution must be positive and finite")
+
+            bathy_mosaic = (
+                read_raster_mosaic(
+                    bathy_path,
+                    bbox_f,
+                    target_resolution=grid_resolution,
+                    max_pixels=max_raster_pixels,
+                    band=bathy_band,
+                    positive_down=depth_positive_down,
+                    scale=bathy_scale,
+                    offset=bathy_offset,
+                    resampling="bilinear",
+                )
+                if has_bathy
+                else None
+            )
+            topo_mosaic = (
+                read_raster_mosaic(
+                    topo_path,
+                    bbox_f,
+                    target_resolution=grid_resolution,
+                    max_pixels=max_raster_pixels,
+                    band=1,
+                    positive_down=topo_positive_down,
+                    scale=topo_scale,
+                    offset=topo_offset,
+                    resampling="average",
+                )
+                if has_topo
+                else None
+            )
+            if topo_mosaic is not None and bathy_mosaic is not None:
+                mosaic = blend_topobathy(
+                    topo_mosaic,
+                    bathy_mosaic,
+                    blend_level=blend_level,
+                    blend_half_width=blend_half_width,
+                )
+            else:
+                mosaic = topo_mosaic if topo_mosaic is not None else bathy_mosaic
+
+        if contour_level is not None:
+            assert mosaic is not None
+            water = contour_water_geometry(
+                mosaic,
+                float(contour_level),
+                bbox_f,
+                simplify_tolerance=simplify_tolerance,
+                min_area=contour_min_area,
+            )
+        else:
+            water = bbox_poly
+            if land_path is not None:
+                try:
+                    import pyogrio
+                except ImportError as exc:  # pragma: no cover
+                    raise ImportError(
+                        "land polygon input requires pyogrio: pip install 'oceanmesh-rs[geo]'"
+                    ) from exc
+                gdf = pyogrio.read_dataframe(str(land_path), bbox=bbox)
+                if len(gdf) > 0:
+                    geoms = shapely.make_valid(gdf.geometry.values)
+                    clipped = [shapely.intersection(g, bbox_poly) for g in geoms]
+                    land = unary_union([g for g in clipped if not g.is_empty])
+                    if pinch_buffer > 0.0 and not land.is_empty:
+                        # Expand land by a tiny amount (default ~1 cm) so islands
+                        # that touch the bbox or each other at a single vertex carve
+                        # a clean notch instead of a pinched water boundary.
+                        land = land.buffer(pinch_buffer, join_style=2)
+                    water = bbox_poly.difference(land)
+            if simplify_tolerance > 0.0:
+                water = water.simplify(simplify_tolerance, preserve_topology=True)
+            water = shapely.make_valid(water)
         lonlat_specs = _polygon_specs_from_shapely(water)
         if not lonlat_specs:
-            raise ValueError("land polygons cover the entire requested bbox")
+            raise ValueError("domain geometry is empty for the requested bbox")
 
         if projection is None:
             lat0 = 0.5 * (lat_min + lat_max)
@@ -451,35 +573,8 @@ class GeoData:
                     if len(coords) >= 2:
                         lines_m.append(transform_ring(coords))
 
-        elevation = None
-        elevation_bounds = None
-        if bathy_path is not None:
-            with rasterio.open(str(bathy_path)) as src:
-                if src.transform.b != 0.0 or src.transform.d != 0.0:
-                    raise ValueError("rotated GeoTIFF transforms are not supported")
-                if src.transform.e > 0.0:
-                    raise ValueError("south-up GeoTIFFs are not supported")
-                win = rasterio.windows.from_bounds(
-                    lon_min, lat_min, lon_max, lat_max, src.transform
-                )
-                col0 = max(int(np.floor(win.col_off)), 0)
-                row0 = max(int(np.floor(win.row_off)), 0)
-                col1 = min(int(np.ceil(win.col_off + win.width)), src.width)
-                row1 = min(int(np.ceil(win.row_off + win.height)), src.height)
-                if col1 <= col0 or row1 <= row0:
-                    raise ValueError("bathymetry raster does not overlap bbox")
-                window = rasterio.windows.Window(col0, row0, col1 - col0, row1 - row0)
-                masked = src.read(bathy_band, window=window, masked=True)
-                arr = np.asarray(masked.filled(np.nan), dtype=np.float64)
-                if src.nodata is not None and np.isfinite(src.nodata):
-                    arr[arr == float(src.nodata)] = np.nan
-                wb = rasterio.windows.bounds(window, src.transform)
-                elevation_bounds = (float(wb[0]), float(wb[1]), float(wb[2]), float(wb[3]))
-                arr = arr * bathy_scale + bathy_offset
-                if depth_positive_down:
-                    arr = -arr
-                elevation = arr
-
+        elevation = None if mosaic is None else mosaic.values
+        elevation_bounds = None if mosaic is None else mosaic.bounds
         return cls(
             polygons_m,
             lines_m,
@@ -489,4 +584,6 @@ class GeoData:
             elevation_bounds=elevation_bounds,
             to_metric=to_metric,
             to_lonlat=to_lonlat,
+            contour_level=contour_level,
+            raster_resolution_deg=grid_resolution,
         )
