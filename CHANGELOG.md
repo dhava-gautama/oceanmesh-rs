@@ -2,6 +2,27 @@
 
 All notable changes to `oceanmesh-rs` are documented in this file.
 
+## [0.1.1] - 2026-12-27
+
+### Changed
+
+- Python wheels now use the PyO3 `abi3-py310` stable ABI: one wheel per
+  OS/architecture covers Python 3.10 through 3.14+ on Linux (manylinux
+  x86_64/aarch64), macOS (x86_64/arm64), and Windows x64.
+- Upgraded to `pyo3` 0.30.1 and `rust-numpy` 0.30 for Python 3.14 support;
+  fixed single-point CRS transforms for older `pyproj`/NumPy combinations.
+- PyPI releases now use Trusted Publishing (OIDC) with PEP 740 attestations.
+  The release workflow smoke-tests wheels on Python 3.10 and 3.14 and publishes
+  from the isolated `pypi` environment.
+- Refreshed README packaging details, benchmark table, and Python 3.10–3.14
+  version metadata.
+
+### Added
+
+- Zero-setup Google Colab quickstart notebook
+  (`examples/colab_quickstart.ipynb`) that builds, diagnoses, plots, and exports
+  a Sunda Strait / Banten fixture mesh.
+
 ## [0.1.0] - 2026-12-27
 
 Initial public release.
@@ -37,4 +58,5 @@ Initial public release.
   reader validation via `xugrid`, `uxarray`, `meshio`, and strict format
   parsers), and cross-platform wheel CI.
 
+[0.1.1]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.1
 [0.1.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.0

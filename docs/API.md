@@ -1,4 +1,4 @@
-# oceanmesh-rs API reference (v0.1.0)
+# oceanmesh-rs API reference (v0.1.1)
 
 Conventions:
 

@@ -4,7 +4,8 @@
 [![PyPI](https://img.shields.io/pypi/v/oceanmesh-rs.svg)](https://pypi.org/project/oceanmesh-rs/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/LICENSE)
 [![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/rust-toolchain.toml)
-[![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/pyproject.toml)
+[![Python: 3.10–3.14](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/pyproject.toml)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/dhava-gautama/oceanmesh-rs/blob/main/examples/colab_quickstart.ipynb)
 
 Fast, pure-Rust unstructured coastal ocean mesh generation with ergonomic Python bindings (`PyO3` + NumPy) and a standalone CLI.
 
@@ -12,7 +13,7 @@ Fast, pure-Rust unstructured coastal ocean mesh generation with ergonomic Python
 
 ![Sunda Strait multi-island mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/sunda_strait_mesh.png)
 
-*Sunda Strait (Selat Sunda) multi-island mesh from full GEBCO_2020 + GSHHG data — 10,765 nodes, 19,525 elements, minimum angle 21.86°, median minimum angle 49.59°.*
+*Sunda Strait (Selat Sunda) multi-island mesh (example preset) from full GEBCO_2020 + GSHHG data — 10,765 nodes, 19,525 elements, minimum angle 21.86°, median minimum angle 49.59°.*
 
 ```text
 GeoData ──► EdgeFx ──► MeshGen ──► Mesh
@@ -25,7 +26,7 @@ GeoData ──► EdgeFx ──► MeshGen ──► Mesh
 | | **oceanmesh-rs** | OceanMesh2D (MATLAB) | CHLNDDEV/oceanmesh (Python/C++) |
 | --- | --- | --- | --- |
 | Runtime | Pure Rust core, PyO3/NumPy Python layer, standalone CLI | MATLAB + `m_map` | Python bindings around CGAL/C++ |
-| Install friction | Prebuilt wheels built in CI; source install needs only Rust 1.85+ | MATLAB license + manual setup scripts | CGAL, Boost/GMP/MPFR, C++ toolchain (or conda) |
+| Install friction | Live on PyPI: `pip install oceanmesh-rs` prebuilt wheels for Linux/macOS/Windows (zero C++/CGAL); source install needs Rust 1.85+ | MATLAB license + manual setup scripts | CGAL, Boost/GMP/MPFR, C++ toolchain (or conda) |
 | License | MIT | GPL-3.0 | GPL-3.0 |
 | Native I/O | ADCIRC `fort.14`, SCHISM `.gr3`, CF/UGRID 1.0 `.nc`, FVCOM `.dat`, MIKE 21 `.mesh`, WW3 `.msh`/`.obc`, SWAN `.fort.14`/`.node`+`.ele`/boundary, SMS/TUFLOW FV `.2dm`, Gmsh `.msh` | ADCIRC, SCHISM, SMS, WW3 utilities | ADCIRC/SCHISM/SMS workflows |
 | Determinism | Fixed-seed byte-deterministic output; lossless `fort.14`/`.gr3`/`.2dm` round-trips | MATLAB RNG and version dependent | Depends on CGAL/version/platform |
@@ -73,7 +74,7 @@ mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary node i
 
 ## Installation
 
-Install from PyPI (prebuilt wheels for Linux manylinux x86_64/aarch64, macOS x86_64/arm64, and Windows x64; Python 3.10–3.13):
+Install from PyPI (prebuilt abi3 wheels for Linux manylinux x86_64/aarch64, macOS x86_64/arm64, and Windows x64; Python 3.10–3.14+):
 
 ```bash
 pip install oceanmesh-rs
@@ -82,7 +83,7 @@ pip install oceanmesh-rs
 pip install "oceanmesh-rs[geo,plot]"
 ```
 
-Source install from GitHub (requires Rust 1.85+ and Python 3.10–3.13):
+Source install from GitHub (requires Rust 1.85+ and Python 3.10–3.14+):
 
 ```bash
 pip install "git+https://github.com/dhava-gautama/oceanmesh-rs.git"
@@ -194,6 +195,8 @@ The fetch helper supports GSHHG shorelines, GEBCO_2020 subsets via NOAA CoastWat
 
 ### Command-line tool
 
+Prebuilt `oceanmesh` binaries for Linux (x86_64/aarch64), macOS (x86_64/arm64), and Windows x64 are attached to each [GitHub Release](https://github.com/dhava-gautama/oceanmesh-rs/releases); alternatively build from source with `cargo build --release -p oceanmesh-cli`.
+
 ```bash
 oceanmesh generate config.toml --out-dir out
 oceanmesh info out/mesh.fort.14
@@ -207,16 +210,17 @@ oceanmesh convert out/mesh.fort.14 out/mesh.2dm
 
 Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land polygons. Hardware metadata is captured in [`benchmarks/results/benchmarks.json`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/benchmarks.json): AMD Ryzen 7 8700F 8-Core Processor (8 logical vCPUs), 5.8 GB RAM, Linux kernel 6.6.114.1-microsoft-standard-WSL2 (x86_64), Python 3.12.3, rustc 1.85.0, release profile (`lto = thin`, `codegen-units = 1`). Each case runs in a fresh subprocess; peak RSS comes from `getrusage(RUSAGE_SELF)`. MeshGen wall time covers boundary resampling, Poisson placement, constrained DistMesh relaxation, cleanup, topology validation, and bathymetry interpolation.
 
-| Region | Resolution | h0 (m) | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (°) | Median min angle (°) | Mean quality | Valid |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Banten | coarse | 1500 | 2,903 | 5,220 | 0.137 | 38,013 | 197.7 | 21.16 | 49.54 | 0.948 | yes |
-| Banten | medium | 800 | 7,399 | 13,612 | 0.467 | 29,132 | 203.0 | 21.28 | 49.57 | 0.950 | yes |
-| Banten | high | 350 | 22,451 | 41,985 | 1.984 | 21,160 | 234.6 | 20.72 | 49.86 | 0.953 | yes |
-| Sunda Strait | coarse | 1500 | 4,361 | 7,743 | 0.226 | 34,253 | 199.2 | 21.24 | 49.17 | 0.945 | yes |
-| Sunda Strait | medium | 800 | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
-| Sunda Strait | high | 350 | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
+| Region | Resolution | h0 (m) | Data source | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (°) | Median min angle (°) | Mean quality | Valid |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Banten | coarse | 1500 | GEBCO_2020 + GSHHG | 2,903 | 5,220 | 0.137 | 38,013 | 197.7 | 21.16 | 49.54 | 0.948 | yes |
+| Banten | medium | 800 | GEBCO_2020 + GSHHG | 7,399 | 13,612 | 0.467 | 29,132 | 203.0 | 21.28 | 49.57 | 0.950 | yes |
+| Banten | high | 350 | GEBCO_2020 + GSHHG | 22,451 | 41,985 | 1.984 | 21,160 | 234.6 | 20.72 | 49.86 | 0.953 | yes |
+| Sunda Strait | coarse | 1500 | GEBCO_2020 + GSHHG | 4,361 | 7,743 | 0.226 | 34,253 | 199.2 | 21.24 | 49.17 | 0.945 | yes |
+| Sunda Strait | medium | 800 | GEBCO_2020 + GSHHG | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
+| Sunda Strait | high | 350 | GEBCO_2020 + GSHHG | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
+| Merak–Anyer | high | 60 | DEMNAS + BATNAS | 16,870 | 31,053 | 1.652 | 18,797 | 161.7 | 23.69 | 49.45 | 0.949 | yes |
 
-The high-resolution Merak–Anyer DEMNAS + BATNAS topobathy preset (49 DEMNAS tiles + 4 BATNAS sources windowed to a 0.00035° grid, 0 m contour domain, `h0 = 60 m` → `max_el = 3000 m`) produces 16,870 nodes and 31,053 elements: GeoData 3.80 s, MeshGen 1.65 s (18,797 elem/s), bathymetry smoothing 0.18 s, peak RSS 161.7 MB, minimum angle 23.69°, median minimum angle 49.45°, mean quality 0.949, `rx0 = 0.25`, `CFL dt = 1.13 s`, valid. Full record in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
+The Merak–Anyer DEMNAS + BATNAS topobathy preset windows 49 DEMNAS tiles and 4 BATNAS sources to a 0.00035° grid on the 0 m contour (`h0 = 60 m` → `max_el = 3000 m`), taking 0.18 s to smooth to `rx0 = 0.25` with `CFL dt = 1.13 s`. Full record in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
 
 Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
 
@@ -247,7 +251,7 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - Byte-for-byte deterministic output for a fixed seed.
 - Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
 - Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
-- Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries. (`meshio` 5.3.5 has no SMS 2DM reader, so `.2dm` is checked by a standalone strict parser in the test suite.)
+- Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries.
 - CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).
 
 Run locally:
@@ -257,8 +261,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 pytest -q
-ruff format --check python tests examples benchmarks
-ruff check python tests examples benchmarks
+ruff format --check python tests examples benchmarks .github/wheel_smoke.py
+ruff check python tests examples benchmarks .github/wheel_smoke.py
 mypy python/oceanmesh_rs
 ```
 

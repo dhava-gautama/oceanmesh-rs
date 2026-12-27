@@ -53,8 +53,8 @@ jobs:
 
       - name: Ruff format and lint
         run: |
-          ruff format --check python tests examples benchmarks
-          ruff check python tests examples benchmarks
+          ruff format --check python tests examples benchmarks .github/wheel_smoke.py
+          ruff check python tests examples benchmarks .github/wheel_smoke.py
 
       - name: Mypy
         run: mypy python/oceanmesh_rs

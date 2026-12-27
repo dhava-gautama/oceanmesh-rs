@@ -239,7 +239,7 @@ impl PySizeGrid {
         })
     }
 
-    fn combine_min(&self, others: Vec<PySizeGrid>) -> PyResult<Self> {
+    fn combine_min(&self, others: Vec<PyRef<'_, PySizeGrid>>) -> PyResult<Self> {
         let mut grids: Vec<&SizeGrid> = vec![&self.inner];
         for g in &others {
             grids.push(&g.inner);

@@ -258,21 +258,29 @@ class GeoData:
         pts = np.asarray(points_lonlat, dtype=np.float64)
         if self._to_metric is None:
             return pts
-        single = pts.ndim == 1
+        if pts.ndim == 1:
+            x, y = self._to_metric.transform(float(pts[0]), float(pts[1]))
+            return np.array([x, y], dtype=np.float64)
         flat = pts.reshape(-1, 2)
+        if len(flat) == 1:
+            x, y = self._to_metric.transform(float(flat[0, 0]), float(flat[0, 1]))
+            return np.array([[x, y]], dtype=np.float64)
         x, y = self._to_metric.transform(flat[:, 0], flat[:, 1])
-        out = np.column_stack([x, y])
-        return out[0] if single else out
+        return np.column_stack([x, y])
 
     def to_lonlat(self, points_m: Any) -> np.ndarray:
         pts = np.asarray(points_m, dtype=np.float64)
         if self._to_lonlat is None:
             return pts
-        single = pts.ndim == 1
+        if pts.ndim == 1:
+            x, y = self._to_lonlat.transform(float(pts[0]), float(pts[1]))
+            return np.array([x, y], dtype=np.float64)
         flat = pts.reshape(-1, 2)
+        if len(flat) == 1:
+            x, y = self._to_lonlat.transform(float(flat[0, 0]), float(flat[0, 1]))
+            return np.array([[x, y]], dtype=np.float64)
         x, y = self._to_lonlat.transform(flat[:, 0], flat[:, 1])
-        out = np.column_stack([x, y])
-        return out[0] if single else out
+        return np.column_stack([x, y])
 
     def sample_elevation(self, points_m: Any, fill: float = np.nan) -> np.ndarray:
         """Sample bed elevation (positive up, metres) at projected points."""

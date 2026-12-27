@@ -7,7 +7,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -17,7 +17,7 @@ homepage = "https://github.com/dhava-gautama/oceanmesh-rs"
 description = "Fast, pure-Rust unstructured coastal ocean mesh generation with Python bindings."
 
 [workspace.dependencies]
-oceanmesh-core = { path = "crates/oceanmesh-core", version = "0.1.0" }
+oceanmesh-core = { path = "crates/oceanmesh-core", version = "0.1.1" }
 robust = "1.2"
 rstar = "0.12"
 rayon = "1.10"
@@ -27,8 +27,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 clap = { version = "4.5", features = ["derive"] }
-pyo3 = "0.23.5"
-numpy = "0.23"
+pyo3 = "0.30.1"
+numpy = "0.30"
 
 [profile.release]
 opt-level = 3
