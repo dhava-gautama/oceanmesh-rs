@@ -6,37 +6,180 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  wheels:
-    name: ${{ matrix.os }} / Python ${{ matrix.python }}
-    runs-on: ${{ matrix.os }}
+  wheels-linux:
+    name: Linux ${{ matrix.target }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-13, macos-14, windows-latest]
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.85.0
+
       - name: Build wheel
         uses: PyO3/maturin-action@v1
         with:
           command: build
-          args: --release --out dist
+          args: --release --locked --out dist -i python${{ matrix.python }}
+          target: ${{ matrix.target }}
           manylinux: auto
+          rust-toolchain: "1.85.0"
+
+      - name: Set up Python for smoke test
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Smoke-test built wheel
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install dist/*.whl
+          python - <<'PY'
+          import os
+          import numpy as np
+          import oceanmesh_rs
+
+          expected = os.environ["EXPECTED_VERSION"].lstrip("v")
+          assert oceanmesh_rs.__version__ == expected, (oceanmesh_rs.__version__, expected)
+          outer = np.array([[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]])
+          geodata = oceanmesh_rs.GeoData.from_planar([(outer, [])])
+          edgefx = oceanmesh_rs.EdgeFx(geodata, h0=250.0, max_el=500.0, grade=0.2)
+          mesh = oceanmesh_rs.MeshGen(geodata, edgefx, max_iter=4, seed=1).generate()
+          assert mesh.n_elements > 0
+          assert mesh.validate().valid
+          print("wheel smoke ok", oceanmesh_rs.__version__, mesh.n_elements)
+          PY
+
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}-py${{ matrix.python }}
+          name: wheels-linux-${{ matrix.target }}-py${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheels-macos:
+    name: macOS ${{ matrix.target }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.target == 'x86_64-apple-darwin' && 'macos-15-intel' || 'macos-15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-apple-darwin, aarch64-apple-darwin]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          targets: ${{ matrix.target }}
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist
+          target: ${{ matrix.target }}
+
+      - name: Smoke-test built wheel
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install dist/*.whl
+          python - <<'PY'
+          import os
+          import numpy as np
+          import oceanmesh_rs
+
+          expected = os.environ["EXPECTED_VERSION"].lstrip("v")
+          assert oceanmesh_rs.__version__ == expected, (oceanmesh_rs.__version__, expected)
+          outer = np.array([[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]])
+          geodata = oceanmesh_rs.GeoData.from_planar([(outer, [])])
+          edgefx = oceanmesh_rs.EdgeFx(geodata, h0=250.0, max_el=500.0, grade=0.2)
+          mesh = oceanmesh_rs.MeshGen(geodata, edgefx, max_iter=4, seed=1).generate()
+          assert mesh.n_elements > 0
+          assert mesh.validate().valid
+          print("wheel smoke ok", oceanmesh_rs.__version__, mesh.n_elements)
+          PY
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}-py${{ matrix.python }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheels-windows:
+    name: Windows x64 / Python ${{ matrix.python }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --locked --out dist
+
+      - name: Smoke-test built wheel
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install dist/*.whl
+          python - <<'PY'
+          import os
+          import numpy as np
+          import oceanmesh_rs
+
+          expected = os.environ["EXPECTED_VERSION"].lstrip("v")
+          assert oceanmesh_rs.__version__ == expected, (oceanmesh_rs.__version__, expected)
+          outer = np.array([[0.0, 0.0], [1000.0, 0.0], [1000.0, 1000.0], [0.0, 1000.0]])
+          geodata = oceanmesh_rs.GeoData.from_planar([(outer, [])])
+          edgefx = oceanmesh_rs.EdgeFx(geodata, h0=250.0, max_el=500.0, grade=0.2)
+          mesh = oceanmesh_rs.MeshGen(geodata, edgefx, max_iter=4, seed=1).generate()
+          assert mesh.n_elements > 0
+          assert mesh.validate().valid
+          print("wheel smoke ok", oceanmesh_rs.__version__, mesh.n_elements)
+          PY
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-x64-py${{ matrix.python }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -45,14 +188,45 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.85.0
+
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
+          rust-toolchain: "1.85.0"
+
+      - name: Verify lean sdist contents
+        shell: bash
+        run: |
+          tar -tzf dist/*.tar.gz > sdist_files.txt
+          cat sdist_files.txt
+          if grep -Eq '(^|/)benchmarks/|(^|/)docs/images/|(^|/)data/|(^|/)examples/output/|\.pyc$' sdist_files.txt; then
+            echo "sdist contains heavy or excluded assets" >&2
+            exit 1
+          fi
+          tar -xOf dist/*.tar.gz --wildcards '*/PKG-INFO' \
+            | grep -E '^(Metadata-Version|Name|Version|License|License-Expression|Requires-Python):'
+
+      - name: Install Rust toolchain for sdist smoke test
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install sdist in clean venv
+        shell: bash
+        run: |
+          python -m venv /tmp/sdist-venv
+          /tmp/sdist-venv/bin/python -m pip install --upgrade pip
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz
+          EXPECTED_VERSION="${GITHUB_REF_NAME#v}" /tmp/sdist-venv/bin/python -c \
+            'import os, oceanmesh_rs; assert oceanmesh_rs.__version__ == os.environ["EXPECTED_VERSION"], oceanmesh_rs.__version__; print("sdist smoke ok", oceanmesh_rs.__version__)'
+
       - name: Upload sdist
         uses: actions/upload-artifact@v4
         with:
@@ -60,15 +234,80 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  cli-binaries:
+    name: CLI ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: oceanmesh-x86_64-unknown-linux-gnu.tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: oceanmesh-aarch64-unknown-linux-gnu.tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive: oceanmesh-x86_64-apple-darwin.tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: oceanmesh-aarch64-apple-darwin.tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: oceanmesh-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.85.0
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build CLI
+        shell: bash
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --release --locked -p oceanmesh-cli --target "${{ matrix.target }}"
+
+      - name: Package CLI (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/${{ matrix.archive }}" -C "target/${{ matrix.target }}/release" oceanmesh
+
+      - name: Package CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ matrix.target }}/release/oceanmesh.exe" `
+            -DestinationPath "dist/${{ matrix.archive }}" -Force
+
+      - name: Upload CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+
   publish-pypi:
     name: Publish to PyPI
-    needs: [wheels, sdist]
+    needs: [wheels-linux, wheels-macos, wheels-windows, sdist]
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/oceanmesh-rs
-    permissions:
-      id-token: write
     steps:
       - name: Download wheels
         uses: actions/download-artifact@v4
@@ -76,19 +315,25 @@ jobs:
           pattern: wheels-*
           path: dist
           merge-multiple: true
+
       - name: Download sdist
         uses: actions/download-artifact@v4
         with:
           name: sdist
           path: dist
+
+      - name: List distributions
+        run: ls -lah dist
+
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist/
 
   publish-crates:
     name: Publish crates to crates.io
-    needs: [wheels]
+    needs: [wheels-linux, wheels-macos, wheels-windows, sdist]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,23 +355,37 @@ jobs:
           cargo publish -p oceanmesh-cli --token "$CARGO_REGISTRY_TOKEN"
 
   github-release:
-    name: GitHub release
-    needs: [wheels, sdist]
+    name: GitHub Release
+    needs: [wheels-linux, wheels-macos, wheels-windows, sdist, cli-binaries, publish-pypi]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Download all release artifacts
+      - name: Download wheels
         uses: actions/download-artifact@v4
         with:
-          pattern: "wheels-*"
+          pattern: wheels-*
           path: dist
           merge-multiple: true
+
       - name: Download sdist
         uses: actions/download-artifact@v4
         with:
           name: sdist
           path: dist
+
+      - name: Download CLI binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/*.zip
           generate_release_notes: true

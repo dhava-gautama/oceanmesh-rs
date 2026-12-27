@@ -1,15 +1,15 @@
 # oceanmesh-rs
 
 [![CI](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/dhava-gautama/oceanmesh-rs/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
-[![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/LICENSE)
+[![Rust MSRV: 1.85](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/rust-toolchain.toml)
+[![Python: 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue.svg)](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/pyproject.toml)
 
 Fast, pure-Rust unstructured coastal ocean mesh generation with ergonomic Python bindings (`PyO3` + NumPy) and a standalone CLI.
 
 `oceanmesh-rs` implements the four-stage OceanMesh2D workflow — **GeoData → EdgeFx → MeshGen → Mesh** — without CGAL, C++, GDAL, or MATLAB runtime dependencies. The Rust core handles exact-predicate geometry, spatial indexing, coastal size functions, constrained DistMesh-style mesh generation, topology cleanup, quality diagnostics, and native ocean-model I/O. Python handles geospatial files with standard wheel packages (`rasterio`, `pyogrio`/`shapely`, `pyproj`) and offers plotting and export helpers.
 
-![Sunda Strait multi-island mesh](docs/images/sunda_strait_mesh.png)
+![Sunda Strait multi-island mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/sunda_strait_mesh.png)
 
 *Sunda Strait (Selat Sunda) multi-island mesh from full GEBCO_2020 + GSHHG data — 10,765 nodes, 19,525 elements, minimum angle 21.86°, median minimum angle 49.59°.*
 
@@ -68,7 +68,7 @@ mesh.write_triangle("sunda_swan")           # metric mesh coords; use ll.write_t
 mesh.write_ww3_obc("sunda.obc")             # WAVEWATCH III open-boundary node ids (coordinate-independent)
 ```
 
-`mesh.depth` returns bathymetry positive down (`-z`); `mesh.elevation` returns bed elevation positive up (`z`). `mesh.set_depth(values, positive_down=True)` accepts either convention. Exporter-specific conventions are documented in [`docs/API.md`](docs/API.md).
+`mesh.depth` returns bathymetry positive down (`-z`); `mesh.elevation` returns bed elevation positive up (`z`). `mesh.set_depth(values, positive_down=True)` accepts either convention. Exporter-specific conventions are documented in [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md).
 
 ## Installation
 
@@ -171,7 +171,7 @@ ll.write_ugrid("merak_anyer_ugrid.nc")
 
 `mesh.quality()` reports the Beckmann–Haidvogel topographic slope factor `rx0` (maximum and mean of `|h_i − h_j| / (h_i + h_j)` over wet edges), `cfl_dt = min(edge_length) / sqrt(g · H_max)`, and the usual angle/area/skewness statistics. `mesh.smooth_bathymetry(max_rx0=..., max_iter=..., preserve_boundary=False)` adjusts only wet-node `z` values using deterministic log-depth cyclic projections (dry nodes and mesh geometry are untouched) until `rx0 <= max_rx0`, returning `initial_rx0`, `final_rx0`, `iterations`, `converged`, and `max_change_m`.
 
-![Merak–Anyer DEMNAS/BATNAS topobathy mesh](docs/images/merak_anyer_demnas_mesh.png)
+![Merak–Anyer DEMNAS/BATNAS topobathy mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/merak_anyer_demnas_mesh.png)
 
 *Merak–Anyer (northern Sunda Strait) DEMNAS + BATNAS topobathy mesh — 16,870 nodes, 31,053 elements, minimum angle 23.69°, median minimum angle 49.45°, `rx0 = 0.25` after deterministic smoothing, `CFL dt = 1.13 s`; full domain (a) and nearshore zoom (b).*
 
@@ -202,11 +202,11 @@ oceanmesh validate out/mesh.gr3
 oceanmesh convert out/mesh.fort.14 out/mesh.2dm
 ```
 
-`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
+`generate` reads TOML or JSON configs (polygons, holes, open boundaries, sizing options, optional elevation grid or constant depth, output formats including `fort14`, `gr3`, `2dm`, `msh`, `swan`, `mesh`, `triangle`, `fvcom`, and `ww3obc`). See [`docs/API.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/docs/API.md) for the schema. CF/UGRID NetCDF output is available through the Python `Mesh.write_ugrid` API. From a source checkout run `cargo run -p oceanmesh-cli -- --help`.
 
 ## Sunda Strait / Banten benchmarks
 
-Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land polygons. Hardware metadata is captured in [`benchmarks/results/benchmarks.json`](benchmarks/results/benchmarks.json): AMD Ryzen 7 8700F 8-Core Processor (8 logical vCPUs), 5.8 GB RAM, Linux kernel 6.6.114.1-microsoft-standard-WSL2 (x86_64), Python 3.12.3, rustc 1.85.0, release profile (`lto = thin`, `codegen-units = 1`). Each case runs in a fresh subprocess; peak RSS comes from `getrusage(RUSAGE_SELF)`. MeshGen wall time covers boundary resampling, Poisson placement, constrained DistMesh relaxation, cleanup, topology validation, and bathymetry interpolation.
+Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land polygons. Hardware metadata is captured in [`benchmarks/results/benchmarks.json`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/benchmarks.json): AMD Ryzen 7 8700F 8-Core Processor (8 logical vCPUs), 5.8 GB RAM, Linux kernel 6.6.114.1-microsoft-standard-WSL2 (x86_64), Python 3.12.3, rustc 1.85.0, release profile (`lto = thin`, `codegen-units = 1`). Each case runs in a fresh subprocess; peak RSS comes from `getrusage(RUSAGE_SELF)`. MeshGen wall time covers boundary resampling, Poisson placement, constrained DistMesh relaxation, cleanup, topology validation, and bathymetry interpolation.
 
 | Region | Resolution | h0 (m) | Nodes | Elements | MeshGen wall (s) | Throughput (elem/s) | Peak RSS (MB) | Min angle (°) | Median min angle (°) | Mean quality | Valid |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -217,23 +217,23 @@ Recorded with full GEBCO_2020 15″ bathymetry and full-resolution GSHHG land po
 | Sunda Strait | medium | 800 | 10,784 | 19,568 | 0.743 | 26,320 | 205.2 | 21.86 | 49.58 | 0.949 | yes |
 | Sunda Strait | high | 350 | 32,082 | 59,422 | 3.314 | 17,932 | 244.8 | 21.36 | 49.85 | 0.952 | yes |
 
-The high-resolution Merak–Anyer DEMNAS + BATNAS topobathy preset (49 DEMNAS tiles + 4 BATNAS sources windowed to a 0.00035° grid, 0 m contour domain, `h0 = 60 m` → `max_el = 3000 m`) produces 16,870 nodes and 31,053 elements: GeoData 3.80 s, MeshGen 1.65 s (18,797 elem/s), bathymetry smoothing 0.18 s, peak RSS 161.7 MB, minimum angle 23.69°, median minimum angle 49.45°, mean quality 0.949, `rx0 = 0.25`, `CFL dt = 1.13 s`, valid. Full record in [`benchmarks/results/topobathy_benchmarks.md`](benchmarks/results/topobathy_benchmarks.md).
+The high-resolution Merak–Anyer DEMNAS + BATNAS topobathy preset (49 DEMNAS tiles + 4 BATNAS sources windowed to a 0.00035° grid, 0 m contour domain, `h0 = 60 m` → `max_el = 3000 m`) produces 16,870 nodes and 31,053 elements: GeoData 3.80 s, MeshGen 1.65 s (18,797 elem/s), bathymetry smoothing 0.18 s, peak RSS 161.7 MB, minimum angle 23.69°, median minimum angle 49.45°, mean quality 0.949, `rx0 = 0.25`, `CFL dt = 1.13 s`, valid. Full record in [`benchmarks/results/topobathy_benchmarks.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/topobathy_benchmarks.md).
 
-Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
+Every preset has minimum angle above 20° with 100% positive areas and valid 2-manifold topology. Full records and reproduction instructions are in [`benchmarks/README.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/README.md). An isolated install attempt against `CHLNDDEV/oceanmesh` (CGAL) on the same benchmark host is documented in [`benchmarks/results/comparison.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/benchmarks/results/comparison.md): there is no PyPI distribution for that environment and the source build fails without GMP/MPFR development libraries and CGAL/Boost headers, so no comparison numbers are reported.
 
-![Benchmark runtime, throughput, and quality](docs/images/benchmark_plot.png)
+![Benchmark runtime, throughput, and quality](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/benchmark_plot.png)
 
 ### Mesh visuals
 
-![Banten coastal mesh](docs/images/banten_coastal_mesh.png)
+![Banten coastal mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/banten_coastal_mesh.png)
 
 *Banten coastal waters example mesh (6,788 nodes, 12,454 elements, minimum angle 21.51°) showing the northern Java Sea shelf and southern Sunda Strait bathymetry transition.*
 
-![Sunda Strait size function](docs/images/sunda_strait_size_function.png)
+![Sunda Strait size function](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/sunda_strait_size_function.png)
 
 *Gradient-limited EdgeFx size function (shoreline-distance + M2 wavelength components) on the Sunda Strait domain.*
 
-Quality distributions and further diagnostics are written by the examples to `examples/output/`; a sample is committed at [`docs/images/sunda_strait_quality.png`](docs/images/sunda_strait_quality.png).
+Quality distributions and further diagnostics are written by the examples to `examples/output/`; a sample is committed at [`docs/images/sunda_strait_quality.png`](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/sunda_strait_quality.png).
 
 ## Quality invariants and tests
 
@@ -279,7 +279,7 @@ mypy python/oceanmesh_rs
 
 ## License and citations
 
-Licensed under the **MIT License** (see [`LICENSE`](LICENSE)). Citation metadata is in [`CITATION.cff`](CITATION.cff).
+Licensed under the **MIT License** (see [`LICENSE`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/LICENSE)). Citation metadata is in [`CITATION.cff`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/CITATION.cff).
 
 The pipeline and coastal heuristics follow the ideas of OceanMesh2D and DistMesh. This is an original clean-room Rust/Python implementation; no GPL MATLAB code is copied or translated.
 
@@ -288,4 +288,4 @@ The pipeline and coastal heuristics follow the ideas of OceanMesh2D and DistMesh
 - Wessel, P., & Smith, W. H. F. (1996). *A global self-consistent, hierarchical, high-resolution shoreline database.* JGR Solid Earth, 101(B4), 8741–8743. (GSHHG shoreline data)
 - GEBCO Compilation Group (2020). *GEBCO_2020 Grid.* https://doi.org/10.5285/a29c5465-b138-234d-e053-6c86abc040b9
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, clean-room rules, and the release process.
+See [`CONTRIBUTING.md`](https://github.com/dhava-gautama/oceanmesh-rs/blob/main/CONTRIBUTING.md) for development setup, clean-room rules, and the release process.

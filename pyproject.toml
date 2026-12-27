@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -8,13 +8,12 @@ version = "0.1.0"
 description = "Fast, pure-Rust unstructured coastal ocean mesh generation with Python bindings"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "oceanmesh-rs contributors" }]
 keywords = ["ocean", "mesh", "meshgen", "adcirc", "coastal", "distmesh", "schism"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -39,7 +38,7 @@ geo = [
 ]
 plot = ["matplotlib>=3.7"]
 dev = [
-    "maturin>=1.7,<2.0",
+    "maturin>=1.9,<2.0",
     "pytest>=8.0",
     "hypothesis>=6.100",
     "ruff>=0.5",
@@ -63,6 +62,8 @@ dev = [
 Homepage = "https://github.com/dhava-gautama/oceanmesh-rs"
 Repository = "https://github.com/dhava-gautama/oceanmesh-rs"
 Documentation = "https://github.com/dhava-gautama/oceanmesh-rs/blob/main/README.md"
+Changelog = "https://github.com/dhava-gautama/oceanmesh-rs/blob/main/CHANGELOG.md"
+Issues = "https://github.com/dhava-gautama/oceanmesh-rs/issues"
 
 [tool.maturin]
 python-source = "python"
@@ -70,10 +71,23 @@ module-name = "oceanmesh_rs._core"
 manifest-path = "crates/oceanmesh-py/Cargo.toml"
 features = ["pyo3/extension-module"]
 bindings = "pyo3"
-exclude = ["python/**/__pycache__/**", "python/**/*.pyc", "**/__pycache__/**"]
+exclude = [
+    "python/**/__pycache__/**",
+    "python/**/*.pyc",
+    "**/__pycache__/**",
+    ".github/**",
+    ".venv/**",
+    "target/**",
+    "dist/**",
+    "benchmarks/**",
+    "data/**",
+    "docs/images/**",
+    "examples/output/**",
+]
 include = [
     { path = "LICENSE", format = "sdist" },
-        { path = "CITATION.cff", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
+    { path = "CITATION.cff", format = "sdist" },
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to `oceanmesh-rs` are documented in this file.
+
+## [0.1.0] - 2026-12-27
+
+Initial public release.
+
+### Added
+
+- Pure-Rust `oceanmesh-core` geometry, sizing, constrained DistMesh-style mesh
+  generation, topology cleanup, validation, bathymetry interpolation, and
+  diagnostics (`rx0`, `cfl_dt`).
+- Exact-predicate geometry primitives (`robust`) with spatial indexing (`rstar`)
+  and `rayon` parallelism: point-in-polygon (`inpoly`), signed distance
+  (`dpoly`), and gradient limiting (`limgrad`).
+- Coastal size functions in `EdgeFx`: shoreline distance, M2 wavelength/CFL
+  bathymetry-aware sizing, topographic slope, channel/feature sizing, and
+  nested/blended size functions.
+- Deterministic, crossing-safe boundary resampling and boundary-aware sliver
+  cleanup producing valid 2-manifold meshes with positive counter-clockwise
+  triangles (minimum angle ≥ 20° on Sunda Strait/Banten presets).
+- Solver-ready native I/O: ADCIRC `fort.14`, SCHISM `.gr3`, SMS/TUFLOW FV
+  `.2dm`, Gmsh 2.2 `.msh` (WAVEWATCH III/Thetis/Firedrake), SWAN boundaries and
+  Triangle `.node`/`.ele`, FVCOM bundles, MIKE 21 `.mesh`, WW3 `.obc`, and
+  CF/UGRID 1.0 NetCDF (`write_ugrid` in Python).
+- Python API (`oceanmesh_rs`) with zero-copy NumPy arrays, CRS reprojection
+  (`to_lonlat`, `reproject`), bathymetry sign conventions, deterministic
+  `smooth_bathymetry`, plotting, and xarray/GeoJSON/GeoPackage export helpers.
+- Windowed multi-tile/directory/glob/VRT raster ingestion and smoothstep
+  topobathy blending with contour-based domain extraction validated on DEMNAS
+  and BATNAS tiles.
+- Standalone `oceanmesh` CLI with `generate`, `info`, `validate`, and `convert`.
+- Showcase examples for Sunda Strait, Banten, and Merak–Anyer (DEMNAS + BATNAS),
+  reproducible public-data helper, and Sunda Strait/Banten/DEMNAS benchmarks.
+- Rust unit/property tests, Python tests (including `hypothesis`, third-party
+  reader validation via `xugrid`, `uxarray`, `meshio`, and strict format
+  parsers), and cross-platform wheel CI.
+
+[0.1.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.1.0
