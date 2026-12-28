@@ -72,6 +72,50 @@ def _assert_close(actual: float, expected: float) -> None:
     assert float(actual) == pytest.approx(float(expected), rel=1e-9, abs=1e-7)
 
 
+def test_mike21_projected_southern_utm(mesh: Mesh, tmp_path: Path) -> None:
+    mikeio = pytest.importorskip("mikeio")
+    southern = mesh.reproject("EPSG:32748")
+    path = tmp_path / "sunda_48s.mesh"
+    southern.write_mike21(path)
+
+    header = path.read_text().splitlines()[0]
+    assert header.startswith(f"100079 1000 {southern.n_nodes} PROJCS[")
+    assert "WGS_1984_UTM_Zone_48S" in header
+    assert "False_Northing" in header
+    assert "10000000" in header
+
+    dhi = mikeio.Mesh(path)
+    assert "48S" in dhi.geometry.projection_string
+    assert "10000000" in dhi.geometry.projection_string
+    assert not dhi.geometry.is_geo
+    assert not dhi.geometry.is_local_coordinates
+    assert dhi.n_nodes == southern.n_nodes
+    assert dhi.n_elements == southern.n_elements
+    assert np.allclose(dhi.node_coordinates[:, :2], southern.nodes)
+    assert np.allclose(dhi.node_coordinates[:, 2], southern.z)
+    assert np.array_equal(dhi.element_table, southern.elements)
+
+    northern = mesh.reproject("EPSG:32648")
+    northern_path = tmp_path / "sunda_48n.mesh"
+    northern.write_mike21(northern_path)
+    assert northern_path.read_text().splitlines()[0] == (f"100079 1000 {northern.n_nodes} UTM-48")
+
+    geographic = mesh.to_lonlat()
+    geographic_path = tmp_path / "sunda_lonlat.mesh"
+    geographic.write_mike21(geographic_path)
+    assert geographic_path.read_text().splitlines()[0] == (
+        f"100079 1000 {geographic.n_nodes} LONG/LAT"
+    )
+
+    for invalid_crs in (None, "", "not a CRS"):
+        geographic.crs = invalid_crs
+        fallback_path = tmp_path / "sunda_unknown.mesh"
+        geographic.write_mike21(fallback_path)
+        assert fallback_path.read_text().splitlines()[0] == (
+            f"100079 1000 {geographic.n_nodes} NON-UTM"
+        )
+
+
 def test_ugrid_read_by_xugrid(mesh: Mesh, tmp_path: Path) -> None:
     xugrid = pytest.importorskip("xugrid")
     ll = mesh.to_lonlat()

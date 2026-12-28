@@ -18,9 +18,10 @@ All notable changes to `oceanmesh-rs` are documented in this file.
   GeoJSON strings with optional `crs="EPSG:4326"`).
 - Named open-boundary segments (`OpenBoundary`, dicts, or `(geometry, label)`
   tuples) stored on `GeoData` and preserved as `Nodestring.label` across
-  `fort.14`, `.gr3`, Gmsh `.msh`, MIKE 21 `.mesh`, and CF/UGRID 1.0 exports
+  `fort.14`, `.gr3`, Gmsh `.msh`, and CF/UGRID 1.0 NetCDF exports
   (UGRID writes `mesh2d_nodestring_nodes`, `mesh2d_nodestring_type`, and
-  `mesh2d_nodestring_label`).
+  `mesh2d_nodestring_label`). MIKE 21 `.mesh` stores numeric boundary codes
+  (1 land, 2+ open) without string labels.
 - Nodal raster sampling through `Mesh.sample_raster(...)`, reusing the windowed
   multi-tile/VRT loader with bilinear sampling and numeric/mean/median/None
   nodata fallbacks.

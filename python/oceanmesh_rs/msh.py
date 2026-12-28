@@ -318,13 +318,25 @@ class Mesh:
         Nodes store bed elevation (positive up) by default; pass
         ``positive_down=True`` to write positive-down depths instead.
         """
-        crs = str(self.crs).upper() if self.crs is not None else ""
-        if crs == "EPSG:4326":
-            projection = "LONG/LAT"
-        elif crs.startswith(("EPSG:326", "EPSG:327")) and len(crs) == 10:
-            projection = f"UTM-{int(crs[-2:])}"
-        else:
-            projection = "NON-UTM"
+        projection = "NON-UTM"
+        if self.crs:
+            try:
+                from pyproj import CRS
+                from pyproj.enums import WktVersion
+
+                crs = CRS.from_user_input(self.crs)
+                if crs.is_geographic:
+                    projection = "LONG/LAT"
+                elif crs.is_projected:
+                    epsg = crs.to_epsg()
+                    if epsg is not None and 32601 <= epsg <= 32660:
+                        projection = f"UTM-{epsg - 32600}"
+                    else:
+                        wkt = " ".join(crs.to_wkt(WktVersion.WKT1_ESRI).split())
+                        if wkt.startswith("PROJCS["):
+                            projection = wkt
+            except (ImportError, TypeError, ValueError, RuntimeError):
+                pass
         self._inner.write_mike21(str(path), bool(positive_down), projection)
 
     def write_triangle(self, prefix: str | Path, *, positive_down: bool = True) -> None:
