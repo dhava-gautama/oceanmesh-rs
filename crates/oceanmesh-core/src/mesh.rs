@@ -132,10 +132,14 @@ pub struct QualityReport {
     pub rx0_mean: f64,
     /// Minimum explicit gravity-wave CFL timestep over mesh edges (seconds).
     pub cfl_dt: f64,
-    /// Number of triangles with an angle greater than 120 degrees.
+    /// Number of triangles with an angle greater than 90 degrees.
     pub obtuse_count: usize,
-    /// Fraction of triangles with an angle greater than 120 degrees.
+    /// Fraction of triangles with an angle greater than 90 degrees.
     pub obtuse_fraction: f64,
+    /// Number of triangles with an angle greater than 120 degrees.
+    pub severely_obtuse_count: usize,
+    /// Fraction of triangles with an angle greater than 120 degrees.
+    pub severely_obtuse_fraction: f64,
     /// Mean finite-volume orthogonality deviation over interior edges (degrees).
     pub fv_orthogonality_mean_deg: f64,
     /// Maximum finite-volume orthogonality deviation over interior edges (degrees).
@@ -369,6 +373,8 @@ impl Mesh {
                 cfl_dt: f64::NAN,
                 obtuse_count: 0,
                 obtuse_fraction: f64::NAN,
+                severely_obtuse_count: 0,
+                severely_obtuse_fraction: f64::NAN,
                 fv_orthogonality_mean_deg: f64::NAN,
                 fv_orthogonality_max_deg: f64::NAN,
                 fv_circumcenter_offset_mean: f64::NAN,
@@ -388,6 +394,7 @@ impl Mesh {
         let mut cfl_min = f64::INFINITY;
         let mut cfl_max = f64::NEG_INFINITY;
         let mut obtuse_count = 0usize;
+        let mut severely_obtuse_count = 0usize;
 
         for &tri in &self.elements {
             let (a, b, c) = self.triangle_points(tri);
@@ -400,8 +407,11 @@ impl Mesh {
             let tri_max = angles[0].max(angles[1]).max(angles[2]);
             min_angle = min_angle.min(tri_min);
             max_angle = max_angle.max(tri_max);
-            if tri_max > 120.0 {
+            if tri_max > 90.0 {
                 obtuse_count += 1;
+            }
+            if tri_max > 120.0 {
+                severely_obtuse_count += 1;
             }
             min_angles.push(tri_min);
             qualities.push(triangle_quality(a, b, c));
@@ -413,12 +423,7 @@ impl Mesh {
             max_skewness = max_skewness.max(skewness);
 
             if let Some(dt) = dt {
-                let mut speed_sum = 0.0;
-                for idx in tri {
-                    let depth = (-self.z[idx as usize]).max(1.0);
-                    speed_sum += (9.807 * depth).sqrt() + (9.807 / depth).sqrt();
-                }
-                let speed = speed_sum / 3.0;
+                let speed = self.triangle_wave_speed(tri);
                 let h_min = a
                     .distance(b)
                     .min(b.distance(c))
@@ -461,6 +466,8 @@ impl Mesh {
             cfl_dt,
             obtuse_count,
             obtuse_fraction: obtuse_count as f64 / n_elements as f64,
+            severely_obtuse_count,
+            severely_obtuse_fraction: severely_obtuse_count as f64 / n_elements as f64,
             fv_orthogonality_mean_deg: fv.ortho_mean,
             fv_orthogonality_max_deg: fv.ortho_max,
             fv_circumcenter_offset_mean: fv.offset_mean,
@@ -574,6 +581,16 @@ impl Mesh {
         edges
     }
 
+    fn triangle_wave_speed(&self, tri: [u32; 3]) -> f64 {
+        tri.iter()
+            .map(|&idx| {
+                let depth = (-self.z[idx as usize]).max(1.0);
+                (9.807 * depth).sqrt() + (9.807 / depth).sqrt()
+            })
+            .sum::<f64>()
+            / 3.0
+    }
+
     /// Compute maximum/mean Beckmann-Haidvogel `rx0` stiffness ratio and the
     /// explicit gravity-wave CFL timestep from mesh edges.
     fn bathymetry_diagnostics(&self) -> (f64, f64, f64) {
@@ -595,10 +612,16 @@ impl Mesh {
                 rx0_sum += ratio;
                 wet_edges += 1;
             }
-            let len = self.nodes[ia].distance(self.nodes[ib]);
-            let depth_floor = (0.5 * (da + db)).max(1.0);
-            let dt_limit = len / (9.807 * depth_floor).sqrt();
-            cfl_dt = cfl_dt.min(dt_limit);
+        }
+        for &tri in &self.elements {
+            let (a, b, c) = self.triangle_points(tri);
+            let speed = self.triangle_wave_speed(tri);
+            let h_min = a
+                .distance(b)
+                .min(b.distance(c))
+                .min(c.distance(a))
+                .max(f64::MIN_POSITIVE);
+            cfl_dt = cfl_dt.min(h_min / speed);
         }
         let rx0_mean = if wet_edges > 0 {
             rx0_sum / wet_edges as f64
@@ -3008,6 +3031,7 @@ mod tests {
         assert!(q.rx0 > 0.5, "expected steep rx0, got {}", q.rx0);
         assert!(q.rx0_mean >= 0.0 && q.rx0_mean <= q.rx0);
         assert!(q.cfl_dt.is_finite() && q.cfl_dt > 0.0);
+        assert!(mesh.quality(Some(q.cfl_dt)).cfl_max.unwrap() <= 1.0 + 1e-9);
         let nodes_before = mesh.nodes.clone();
         let elems_before = mesh.elements.clone();
         let original_z = mesh.z.clone();

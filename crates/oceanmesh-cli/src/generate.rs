@@ -629,7 +629,7 @@ pub fn run_generate(config_path: &Path, out_dir: &Path) -> Result<String, String
     }
     let quality = mesh.quality(None);
     Ok(format!(
-        "generated {} nodes / {} elements | nested={} | min_angle={:.2} deg median_min_angle={:.2} deg mean_quality={:.3} obtuse={} rx0={:.4} cfl_dt={:.3}s | outputs: {}",
+        "generated {} nodes / {} elements | nested={} | min_angle={:.2} deg median_min_angle={:.2} deg mean_quality={:.3} obtuse_count={} obtuse_fraction={:.3} severely_obtuse_count={} severely_obtuse_fraction={:.3} rx0={:.4} cfl_dt={:.3}s | outputs: {}",
         mesh.n_nodes(),
         mesh.n_elements(),
         nested_used,
@@ -637,6 +637,9 @@ pub fn run_generate(config_path: &Path, out_dir: &Path) -> Result<String, String
         quality.median_min_angle_deg,
         quality.mean_quality,
         quality.obtuse_count,
+        quality.obtuse_fraction,
+        quality.severely_obtuse_count,
+        quality.severely_obtuse_fraction,
         quality.rx0,
         quality.cfl_dt,
         written.join(", ")

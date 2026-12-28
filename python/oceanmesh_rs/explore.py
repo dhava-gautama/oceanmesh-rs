@@ -33,7 +33,7 @@ def _element_metrics(mesh: Any) -> dict[str, np.ndarray]:
     depth = np.maximum(-z, 0.0)
     edge_pairs = ((0, 1), (1, 2), (2, 0))
     rx0 = np.zeros(len(elems), dtype=np.float64)
-    cfl_dt = np.full(len(elems), np.inf, dtype=np.float64)
+    h_min = np.full(len(elems), np.inf, dtype=np.float64)
     for i, j in edge_pairs:
         ni = elems[:, i]
         nj = elems[:, j]
@@ -43,9 +43,10 @@ def _element_metrics(mesh: Any) -> dict[str, np.ndarray]:
         ratio = np.where(wet, np.abs(di - dj) / np.maximum(di + dj, 1e-30), 0.0)
         rx0 = np.maximum(rx0, ratio)
         length = np.linalg.norm(pts[nj] - pts[ni], axis=1)
-        depth_floor = np.maximum(0.5 * (di + dj), 1.0)
-        dt_limit = length / np.sqrt(9.807 * depth_floor)
-        cfl_dt = np.minimum(cfl_dt, dt_limit)
+        h_min = np.minimum(h_min, length)
+    tri_depth = np.maximum(-z[elems], 1.0)
+    speed = np.mean(np.sqrt(9.807 * tri_depth) + np.sqrt(9.807 / tri_depth), axis=1)
+    cfl_dt = h_min / speed
     cfl_dt = np.where(np.isfinite(cfl_dt), cfl_dt, 0.0)
     return {
         "min_angle_deg": min_angle,

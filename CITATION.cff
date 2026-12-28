@@ -7,7 +7,9 @@ version: 0.3.0
 date-released: 2026-12-27
 license: MIT
 authors:
-  - name: "oceanmesh-rs contributors"
+  - family-names: Gautama
+    given-names: Dhava
+    orcid: "https://orcid.org/0009-0004-8578-8470"
 repository-code: "https://github.com/dhava-gautama/oceanmesh-rs"
 homepage: "https://github.com/dhava-gautama/oceanmesh-rs"
 keywords:

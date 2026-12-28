@@ -93,6 +93,20 @@ def test_final_gradient_limit_and_cfl() -> None:
     assert np.isfinite(ef_cfl.values).all()
 
 
+def test_steep_cfl_floor_and_gradient_hold_together() -> None:
+    depth = np.tile(np.linspace(2.0, 1500.0, 21), (21, 1))
+    geodata = GeoData.from_planar(
+        [_rect(0.0, 0.0, 2000.0, 2000.0)],
+        elevation=-np.flipud(depth),
+        elevation_bounds=(0.0, 0.0, 2000.0, 2000.0),
+    )
+    ef = EdgeFx(geodata, h0=100.0, max_el=1000.0, grade=0.1, dt=6.0, max_cr=0.5)
+    assert _max_grid_gradient(ef) <= 0.1 + 1e-9
+    local_depth = np.maximum(-ef.elevation, 1.0)
+    speed = np.sqrt(9.807 * local_depth) + np.sqrt(9.807 / local_depth)
+    assert np.max(6.0 * speed / ef.values) <= 0.5 + 1e-9
+
+
 def test_feature_size_and_channel_sizing(strait_geodata: GeoData) -> None:
     ef_fs = EdgeFx(strait_geodata, h0=300.0, max_el=1500.0, fs=8.0, grade=0.2)
     assert "fs" in ef_fs.component_names

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -250,8 +251,12 @@ def test_named_open_boundary_labels_roundtrip_formats(
     expected_labels = sorted(label for label in open_labels if label)
     for path in (f14, gr3, msh, mike):
         back = Mesh.read(path)
-        assert sorted(ns.label for ns in back.open_nodestrings if ns.label) == expected_labels
-        assert [ns.tag for ns in back.nodestrings] == [ns.tag for ns in mesh.nodestrings]
+        if path != mike:
+            assert sorted(ns.label for ns in back.open_nodestrings if ns.label) == expected_labels
+            assert [ns.tag for ns in back.nodestrings] == [ns.tag for ns in mesh.nodestrings]
+        else:
+            assert back.n_nodes == mesh.n_nodes and back.n_elements == mesh.n_elements
+            assert back.open_nodestrings
 
     ugrid = tmp_path / "mesh.nc"
     mesh.write_ugrid(ugrid)
@@ -365,6 +370,8 @@ def test_quality_reports_obtuse_and_fv_metrics(nested_geodata: GeoData) -> None:
     for key in (
         "obtuse_count",
         "obtuse_fraction",
+        "severely_obtuse_count",
+        "severely_obtuse_fraction",
         "fv_orthogonality_mean_deg",
         "fv_orthogonality_max_deg",
         "fv_circumcenter_offset_mean",
@@ -373,9 +380,27 @@ def test_quality_reports_obtuse_and_fv_metrics(nested_geodata: GeoData) -> None:
         assert key in q
     assert 0 <= q["obtuse_count"] <= q["n_elements"]
     assert q["obtuse_fraction"] == pytest.approx(q["obtuse_count"] / q["n_elements"])
+    assert 0 <= q["severely_obtuse_count"] <= q["obtuse_count"]
+    assert q["severely_obtuse_fraction"] == pytest.approx(
+        q["severely_obtuse_count"] / q["n_elements"]
+    )
     assert q["fv_orthogonality_mean_deg"] <= q["fv_orthogonality_max_deg"] + 1e-9
     assert q["fv_circumcenter_offset_mean"] <= q["fv_circumcenter_offset_max"] + 1e-9
     assert q["cfl_dt"] > 0.0
+
+
+def test_quality_obtuse_thresholds() -> None:
+    from oceanmesh_rs import _core
+
+    for angle_deg, expected_obtuse, expected_severe in ((90.0, 0, 0), (100.0, 1, 0), (130.0, 1, 1)):
+        angle = np.deg2rad(angle_deg)
+        nodes = np.array([[0.0, 0.0], [1.0, 0.0], [np.cos(angle), np.sin(angle)]])
+        inner = _core.Mesh("triangle", nodes, np.full(3, -1.0), np.array([[0, 1, 2]]))
+        q = Mesh(inner).quality()
+        assert q["obtuse_count"] == expected_obtuse
+        assert q["severely_obtuse_count"] == expected_severe
+        assert q["obtuse_fraction"] == expected_obtuse
+        assert q["severely_obtuse_fraction"] == expected_severe
 
 
 def test_optimize_fv_flips_obtuse_quad_and_is_deterministic() -> None:
@@ -539,6 +564,32 @@ def test_generate_progress_callback_stages_and_errors(nested_geodata: GeoData) -
 
     with pytest.raises(RuntimeError, match="abort callback"):
         MeshGen(nested_geodata, edgefx, max_iter=3, seed=3).generate(progress=boom)
+
+
+def test_progress_callback_from_python_worker_thread(nested_geodata: GeoData) -> None:
+    edgefx = EdgeFx(nested_geodata, h0=1500.0, max_el=2500.0, grade=0.2)
+    events: list[str] = []
+    errors: list[BaseException] = []
+    worker_id: list[int] = []
+
+    def callback(event: dict[str, object]) -> None:
+        assert threading.get_ident() == worker_id[0]
+        events.append(str(event["stage"]))
+
+    def run() -> None:
+        worker_id.append(threading.get_ident())
+        try:
+            MeshGen(nested_geodata, edgefx, max_iter=3, seed=4).generate(progress=callback)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+    assert not errors
+    assert events[0] == "resample"
+    assert events[-1] == "finalize"
 
 
 # -------------------------------------------------------------------- explore

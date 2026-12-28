@@ -25,7 +25,8 @@ All notable changes to `oceanmesh-rs` are documented in this file.
   multi-tile/VRT loader with bilinear sampling and numeric/mean/median/None
   nodata fallbacks.
 - Finite-volume diagnostics in `Mesh.quality()`: `max_angle_deg` (already
-  present) plus `obtuse_count`, `obtuse_fraction`, `fv_orthogonality_*_deg`
+  present) plus `obtuse_count`/`obtuse_fraction` for triangles above 90°,
+  `severely_obtuse_count`/`severely_obtuse_fraction` above 120°, `fv_orthogonality_*_deg`
   (cell-centroid to face-normal deviation), and `fv_circumcenter_offset_*`.
 - Deterministic, constraint-safe `Mesh.optimize_fv(...)` (and
   `MeshGen(fv_optimize=True)`) with obtuse-angle edge flips and
@@ -39,6 +40,8 @@ All notable changes to `oceanmesh-rs` are documented in this file.
   with constraint-edge overlays.
 - Optional progress callback on `MeshGen.generate(progress=...)` emitting
   `resample`, `poisson`, `relax`, and `finalize` events.
+- Heavy Rust sizing, mesh generation, smoothing, optimization, and mesh file I/O
+  release the Python GIL; progress callbacks reacquire it for each invocation.
 - CLI `generate` support for `nested`, named open boundaries
   (`open_boundaries = [{ points = [...], label = "..." }]`), and
   `fv_optimize`/`fv_iterations`.
@@ -54,6 +57,16 @@ All notable changes to `oceanmesh-rs` are documented in this file.
 - Deterministic cleanup now removes boundary slivers via boundary ear/low-valence removal, short boundary-edge collapses, and boundary-aware interior vertex optimization with vertex-link manifold checks; touching water-polygon boundary vertices are de-duplicated during resampling, recovering `min_angle >= 20°` on the Merak Port transition while keeping breakwater constraints locked.
 
 ### Changed
+
+- The pinned grid gradient limiter lowers sizes monotonically while preserving
+  pinned cells; sizing re-limits gradients after applying CFL bounds.
+  Wavelength sizing uses a 1 m minimum depth on dry land, and mesh CFL
+  diagnostics use the same gravity-wave speed convention as CFL sizing.
+- The Gmsh reader traverses all boundary branches at multi-way junctions.
+  Exports follow SCHISM `.gr3`, MIKE 21 `.mesh`, FVCOM `*_grd.dat`, SMS `.2dm`,
+  and ADCIRC `fort.14` formats, including ADCIRC mainland `IBTYPE = 0` and
+  island `IBTYPE = 1`. Tests open MIKE 21 output with `mikeio` and apply strict
+  independent format checks to the other solver files.
 
 - Sub-grid water components (tiny contour ponds/islets) are dropped during
   boundary resampling, and CDT construction uses spade's non-panicking
@@ -143,7 +156,7 @@ Initial public release.
 - Showcase examples for Sunda Strait, Banten, and Merak–Anyer (DEMNAS + BATNAS),
   reproducible public-data helper, and Sunda Strait/Banten/DEMNAS benchmarks.
 - Rust unit/property tests, Python tests (including `hypothesis`, third-party
-  reader validation via `xugrid`, `uxarray`, `meshio`, and strict format
+  reader validation via `xugrid`, `uxarray`, `meshio`, `mikeio`, and strict format
   parsers), and cross-platform wheel CI.
 
 [0.3.0]: https://github.com/dhava-gautama/oceanmesh-rs/releases/tag/v0.3.0

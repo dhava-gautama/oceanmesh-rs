@@ -318,7 +318,14 @@ class Mesh:
         Nodes store bed elevation (positive up) by default; pass
         ``positive_down=True`` to write positive-down depths instead.
         """
-        self._inner.write_mike21(str(path), bool(positive_down))
+        crs = str(self.crs).upper() if self.crs is not None else ""
+        if crs == "EPSG:4326":
+            projection = "LONG/LAT"
+        elif crs.startswith(("EPSG:326", "EPSG:327")) and len(crs) == 10:
+            projection = f"UTM-{int(crs[-2:])}"
+        else:
+            projection = "NON-UTM"
+        self._inner.write_mike21(str(path), bool(positive_down), projection)
 
     def write_triangle(self, prefix: str | Path, *, positive_down: bool = True) -> None:
         """Write Triangle ``.node`` and ``.ele`` files for unstructured SWAN.
@@ -693,6 +700,11 @@ class Mesh:
         )
 
     def quality(self, dt: float | None = None) -> dict[str, Any]:
+        """Return mesh diagnostics; obtuse angles are >90°, severe angles >120°.
+
+        The dictionary includes ``obtuse_count``/``obtuse_fraction`` and
+        ``severely_obtuse_count``/``severely_obtuse_fraction``.
+        """
         return dict(self._inner.quality(dt))
 
     # --------------------------------------------------------------- exports

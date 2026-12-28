@@ -3,11 +3,10 @@
 * CF/UGRID 1.0 NetCDF: parsed and topology-checked with ``xugrid`` and, when
   installed, ``uxarray``.
 * Gmsh 2.2 ``.msh``: read with ``meshio`` (points, cells, physical tags).
-* SMS ``.2dm``: ``meshio`` 5.3.5 does not ship a 2DM reader, so the file is
-  checked by a standalone strict parser in this module (counts, 1-based
-  indices, node sign convention, nodestring tags, 2-manifold edges).
-* ADCIRC ``fort.14``, SCHISM ``.gr3``, FVCOM, MIKE 21, Triangle, and WW3
-  ``.obc``: strict independent format/index/sign assertions.
+* MIKE 21 ``.mesh``: parsed by ``mikeio.Mesh`` and checked independently.
+* SMS ``.2dm``, ADCIRC ``fort.14``, SCHISM ``.gr3``, and FVCOM: strict
+  standalone format parsers check counts, indices, boundaries, and topology.
+* Triangle and WW3 ``.obc``: independent format/index/sign assertions.
 """
 
 from __future__ import annotations
@@ -185,11 +184,10 @@ def _parse_2dm(
 ]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     assert lines[0] == "MESH2D"
-    assert lines[1].startswith("TITLE ")
     nodes: dict[int, tuple[float, float, float]] = {}
     triangles: list[tuple[int, int, int]] = []
     nodestrings: list[tuple[int, list[int]]] = []
-    for line in lines[2:]:
+    for line in lines[1:]:
         tokens = line.split()
         key = tokens[0].upper()
         if key == "ND":
@@ -202,11 +200,13 @@ def _parse_2dm(
             assert int(tokens[1]) == len(triangles) + 1
             triangles.append((int(tokens[2]), int(tokens[3]), int(tokens[4])))
         elif key == "NS":
-            assert int(tokens[1]) == len(nodestrings) + 1
-            count = int(tokens[2])
-            ids = [int(v) for v in tokens[3 : 3 + count]]
-            assert len(ids) == count
-            nodestrings.append((int(tokens[1]), ids))
+            values = [int(v) for v in tokens[1:]]
+            assert len(values) >= 3
+            terminal = next(i for i, v in enumerate(values) if v < 0)
+            ids = values[: terminal + 1]
+            assert all(v > 0 for v in ids[:-1])
+            assert values[terminal + 1 :] in ([1], [2])
+            nodestrings.append((values[-1], ids))
         else:
             raise AssertionError(f"unexpected .2dm record: {line}")
     return nodes, triangles, nodestrings
@@ -241,12 +241,8 @@ def test_sms_2dm_strict_independent_parser(mesh: Mesh, tmp_path: Path) -> None:
     valid = [ns for ns in ll.nodestrings if len(ns.nodes) >= 2]
     assert len(nodestrings) == len(valid)
     for (_, ids), ns in zip(nodestrings, valid, strict=True):
-        expected_tag = "open" if ids[0] < 0 else "land"
-        assert expected_tag == ns.tag
+        assert ids[-1] < 0 and all(v > 0 for v in ids[:-1])
         assert [abs(v) - 1 for v in ids] == ns.nodes.tolist()
-        if ns.tag == "open":
-            assert ids[0] < 0
-            assert all(v > 0 for v in ids[1:])
 
 
 def test_adcirc_schism_fvcom_mike_triangle_ww3_contracts(mesh: Mesh, tmp_path: Path) -> None:
@@ -297,10 +293,19 @@ def test_adcirc_schism_fvcom_mike_triangle_ww3_contracts(mesh: Mesh, tmp_path: P
         f"{sum(len(ns.nodes) for ns in land_ns)} = Total number of land boundary nodes"
     )
     cursor += 2
-    for i, ns in enumerate(land_ns):
-        assert lines[cursor].startswith(
-            f"{len(ns.nodes)} 0 = Number of nodes for land boundary {i + 1}"
+    for ns in land_ns:
+        count, ibtype = map(int, lines[cursor].split("=", 1)[0].split())
+        assert count == len(ns.nodes) and ibtype in (0, 1)
+        ring = ns.nodes.astype(int)
+        closed = len(ring) >= 3 and tuple(
+            sorted((int(ring[0]), int(ring[-1])))
+        ) in _boundary_edge_set(ll)
+        signed_area = sum(
+            ll.x[int(ring[k])] * ll.y[int(ring[(k + 1) % len(ring)])]
+            - ll.x[int(ring[(k + 1) % len(ring)])] * ll.y[int(ring[k])]
+            for k in range(len(ring))
         )
+        assert ibtype == (1 if closed and signed_area < 0 else 0)
         cursor += 1
         ids = [int(lines[cursor + k]) - 1 for k in range(len(ns.nodes))]
         assert ids == ns.nodes.tolist()
@@ -310,36 +315,27 @@ def test_adcirc_schism_fvcom_mike_triangle_ww3_contracts(mesh: Mesh, tmp_path: P
     # --------------------------------------------------------------- SCHISM .gr3
     gr3 = tmp_path / "sunda.gr3"
     ll.write_gr3(gr3)
-    lines = gr3.read_text().splitlines()
-    assert lines[0] == ll.title
-    assert tuple(int(v) for v in lines[1].split()[:2]) == (ll.n_elements, ll.n_nodes)
-    cursor = 2
-    for i in range(ll.n_nodes):
-        tokens = lines[cursor + i].split()
-        assert int(tokens[0]) == i + 1
-        _assert_close(float(tokens[1]), ll.x[i])
-        _assert_close(float(tokens[2]), ll.y[i])
-        _assert_close(float(tokens[3]), -ll.z[i])
-    cursor += ll.n_nodes
-    for i in range(ll.n_elements):
-        tokens = lines[cursor + i].split()
-        assert int(tokens[0]) == i + 1
-        assert [int(v) - 1 for v in tokens[1:4]] == ll.elements[i].tolist()
-    cursor += ll.n_elements
-    assert int(lines[cursor]) == len(valid_ns)
-    cursor += 1
-    for ns in valid_ns:
-        tokens = [int(v) for v in lines[cursor].split()]
-        assert tokens[0] == len(ns.nodes)
-        ids = tokens[1:]
-        if ns.tag == "open":
-            assert ids[0] < 0
-            assert all(v > 0 for v in ids[1:])
-        else:
-            assert all(v > 0 for v in ids)
-        assert [abs(v) - 1 for v in ids] == ns.nodes.tolist()
+    gr3_lines = gr3.read_text().splitlines()
+    assert gr3_lines[: 2 + ll.n_nodes + ll.n_elements] == lines[: 2 + ll.n_nodes + ll.n_elements]
+    cursor = 2 + ll.n_nodes + ll.n_elements
+    assert int(gr3_lines[cursor].split()[0]) == len(open_ns)  # NOPE
+    assert int(gr3_lines[cursor + 1].split()[0]) == sum(len(ns.nodes) for ns in open_ns)  # NETA
+    cursor += 2
+    for ns in open_ns:
+        assert int(gr3_lines[cursor].split()[0]) == len(ns.nodes)
         cursor += 1
-    assert cursor == len(lines)
+        assert [int(v) - 1 for v in gr3_lines[cursor : cursor + len(ns.nodes)]] == ns.nodes.tolist()
+        cursor += len(ns.nodes)
+    assert int(gr3_lines[cursor].split()[0]) == len(land_ns)  # NBOU
+    assert int(gr3_lines[cursor + 1].split()[0]) == sum(len(ns.nodes) for ns in land_ns)  # NVEL
+    cursor += 2
+    for ns in land_ns:
+        count, ibtype = map(int, gr3_lines[cursor].split("=", 1)[0].split())
+        assert count == len(ns.nodes) and ibtype in (0, 1)
+        cursor += 1
+        assert [int(v) - 1 for v in gr3_lines[cursor : cursor + count]] == ns.nodes.tolist()
+        cursor += count
+    assert cursor == len(gr3_lines)
 
     # ------------------------------------------------------------------ FVCOM
     fvcom_prefix = tmp_path / "sunda_fvcom"
@@ -347,15 +343,18 @@ def test_adcirc_schism_fvcom_mike_triangle_ww3_contracts(mesh: Mesh, tmp_path: P
     grd = (tmp_path / "sunda_fvcom_grd.dat").read_text().splitlines()
     assert grd[0] == f"Node Number = {ll.n_nodes}"
     assert grd[1] == f"Cell Number = {ll.n_elements}"
-    for i in range(ll.n_nodes):
+    assert len(grd) == 2 + ll.n_elements + ll.n_nodes
+    for i in range(ll.n_elements):
         tokens = grd[2 + i].split()
-        assert int(tokens[0]) == i + 1
+        assert len(tokens) == 5 and int(tokens[0]) == i + 1
+        assert [int(v) - 1 for v in tokens[1:4]] == ll.elements[i].tolist()
+        assert int(tokens[4]) == 1
+    for i in range(ll.n_nodes):
+        tokens = grd[2 + ll.n_elements + i].split()
+        assert len(tokens) == 4 and int(tokens[0]) == i + 1
         _assert_close(float(tokens[1]), ll.x[i])
         _assert_close(float(tokens[2]), ll.y[i])
-    for i in range(ll.n_elements):
-        tokens = grd[2 + ll.n_nodes + i].split()
-        assert int(tokens[0]) == i + 1
-        assert [int(v) - 1 for v in tokens[1:4]] == ll.elements[i].tolist()
+        _assert_close(float(tokens[3]), -ll.z[i])
     dep = (tmp_path / "sunda_fvcom_dep.dat").read_text().splitlines()
     assert dep[0] == f"Node Number = {ll.n_nodes}"
     for i in range(ll.n_nodes):
@@ -374,43 +373,32 @@ def test_adcirc_schism_fvcom_mike_triangle_ww3_contracts(mesh: Mesh, tmp_path: P
     # ---------------------------------------------------------------- MIKE 21
     mike = tmp_path / "sunda.mesh"
     ll.write_mike21(mike)
-    text = mike.read_text()
-    sections = {}
-    current = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            current = line[1:-1]
-            sections[current] = []
-            continue
-        assert current is not None
-        sections[current].append(line)
-    header = dict(item.split("=") for item in sections["MESH"])
-    header = {k.strip(): v.strip() for k, v in header.items()}
-    assert header["version"] == "1.0"
-    assert int(header["node_count"]) == ll.n_nodes
-    assert int(header["element_count"]) == ll.n_elements
-    assert int(header["boundary_count"]) == len(valid_ns)
-    assert len(sections["NODES"]) == ll.n_nodes
-    for i, line in enumerate(sections["NODES"]):
-        tokens = line.split()
-        assert int(tokens[0]) == i + 1
-        _assert_close(float(tokens[1]), ll.x[i])
-        _assert_close(float(tokens[2]), ll.y[i])
-        _assert_close(float(tokens[3]), ll.z[i])
-    assert len(sections["ELEMENTS"]) == ll.n_elements
-    for i, line in enumerate(sections["ELEMENTS"]):
-        tokens = line.split()
-        assert int(tokens[0]) == i + 1
-        assert [int(v) - 1 for v in tokens[1:4]] == ll.elements[i].tolist()
-    assert len(sections["BOUNDARIES"]) == len(valid_ns)
-    for line, ns in zip(sections["BOUNDARIES"], valid_ns, strict=True):
-        tokens = [int(v) for v in line.split()]
-        assert tokens[1] == (2 if ns.tag == "open" else 1)
-        assert tokens[2] == len(ns.nodes)
-        assert [v - 1 for v in tokens[3:]] == ns.nodes.tolist()
+    rows = [line.split() for line in mike.read_text().splitlines()]
+    assert rows[0] == ["100079", "1000", str(ll.n_nodes), "LONG/LAT"]
+    assert len(rows) == ll.n_nodes + ll.n_elements + 2
+    expected_codes = np.zeros(ll.n_nodes, dtype=int)
+    for ns in land_ns:
+        expected_codes[ns.nodes] = 1
+    for code, ns in enumerate(open_ns, start=2):
+        expected_codes[ns.nodes] = code
+    for i, row in enumerate(rows[1 : 1 + ll.n_nodes]):
+        assert len(row) == 5 and int(row[0]) == i + 1
+        _assert_close(float(row[1]), ll.x[i])
+        _assert_close(float(row[2]), ll.y[i])
+        _assert_close(float(row[3]), ll.z[i])
+        assert int(row[4]) == expected_codes[i]
+    assert rows[ll.n_nodes + 1] == [str(ll.n_elements), "3", "21"]
+    for i, row in enumerate(rows[ll.n_nodes + 2 :]):
+        assert len(row) == 4 and int(row[0]) == i + 1
+        assert [int(v) - 1 for v in row[1:]] == ll.elements[i].tolist()
+    import mikeio
+
+    dhi = mikeio.Mesh(mike)
+    assert dhi.n_nodes == ll.n_nodes
+    assert dhi.n_elements == ll.n_elements
+    assert np.allclose(dhi.node_coordinates[:, :2], ll.nodes)
+    assert np.allclose(dhi.node_coordinates[:, 2], ll.z)
+    assert np.array_equal(dhi.codes, expected_codes)
 
     # --------------------------------------------------------------- Triangle
     tri_prefix = tmp_path / "sunda_swan"

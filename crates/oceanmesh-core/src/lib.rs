@@ -80,12 +80,16 @@ mod tests {
     fn fort14_roundtrip_is_lossless() {
         let mesh = annulus_mesh();
         let text = io::fort14::format_fort14(&mesh).unwrap();
+        assert!(text
+            .lines()
+            .any(|line| line.contains(" 1 = Number of nodes for land boundary")));
         let back = io::fort14::parse(&text).unwrap();
         assert_eq!(mesh.title, back.title);
         assert_eq!(mesh.nodes, back.nodes);
         assert_eq!(mesh.z, back.z);
         assert_eq!(mesh.elements, back.elements);
         assert_eq!(mesh.nodestrings, back.nodestrings);
+        assert_eq!(text, io::fort14::format_fort14(&back).unwrap());
     }
 
     #[test]
@@ -169,21 +173,25 @@ mod tests {
     }
 
     #[test]
-    fn mike21_roundtrip_is_lossless() {
+    fn mike21_roundtrip_preserves_supported_fields() {
         let mesh = annulus_mesh();
         let dir = temp_dir("mike21");
         let path = dir.join("mesh.mesh");
         write_mesh(&path, MeshFormat::Mike21, &mesh).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("[MESH]"));
-        assert!(text.contains("[NODES]"));
-        assert!(text.contains("[ELEMENTS]"));
-        assert!(text.contains("[BOUNDARIES]"));
+        assert!(text.starts_with("100079 1000 "));
         let back = read_mesh(&path, None).unwrap();
         assert_eq!(mesh.nodes, back.nodes);
         assert_eq!(mesh.z, back.z);
         assert_eq!(mesh.elements, back.elements);
-        assert_eq!(mesh.nodestrings, back.nodestrings);
+        assert!(back
+            .nodestrings
+            .iter()
+            .any(|ns| ns.tag == BoundaryTag::Open));
+        assert!(back
+            .nodestrings
+            .iter()
+            .any(|ns| ns.tag == BoundaryTag::Land));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -280,7 +288,10 @@ mod tests {
         let path = dir.join("labels.mesh");
         io::mike21::write(&path, &mesh).unwrap();
         let back = io::mike21::read(&path).unwrap();
-        assert_eq!(mesh.nodestrings[0].label, back.nodestrings[0].label);
+        assert!(back
+            .nodestrings
+            .iter()
+            .any(|ns| ns.tag == BoundaryTag::Open));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -404,10 +415,28 @@ mod tests {
         let q = mesh.quality(None);
         assert_eq!(q.obtuse_count, 1);
         assert!((q.obtuse_fraction - 1.0).abs() < 1e-12);
+        assert_eq!(q.severely_obtuse_count, 1);
+        assert!((q.severely_obtuse_fraction - 1.0).abs() < 1e-12);
         assert!(q.max_angle_deg > 150.0);
         assert!(q.fv_circumcenter_offset_mean.is_finite());
         assert!(q.fv_circumcenter_offset_mean > 0.0);
         assert!(q.fv_orthogonality_mean_deg.is_finite());
+    }
+
+    #[test]
+    fn quality_distinguishes_obtuse_thresholds() {
+        let angle = 100.0_f64.to_radians();
+        let nodes = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(angle.cos(), angle.sin()),
+        ];
+        let mesh = Mesh::new("moderate", nodes, vec![-1.0; 3], vec![[0, 1, 2]]).unwrap();
+        let q = mesh.quality(None);
+        assert_eq!(q.obtuse_count, 1);
+        assert_eq!(q.severely_obtuse_count, 0);
+        assert_eq!(q.obtuse_fraction, 1.0);
+        assert_eq!(q.severely_obtuse_fraction, 0.0);
     }
 
     #[test]

@@ -8,8 +8,8 @@ use crate::error::{MeshError, Result};
 use crate::geometry::Point;
 use crate::io::{
     attach_nodestring_labels, depth_from_elevation, elevation_from_depth, fmt_f64, label_marker,
-    next_nonempty, parse_boundary_tokens, parse_f64, parse_i64, parse_label_marker, parse_tokens,
-    read_text, strip_comment, write_text,
+    land_ibtype, next_nonempty, parse_boundary_tokens, parse_f64, parse_i64, parse_label_marker,
+    parse_tokens, read_text, strip_comment, write_text,
 };
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
@@ -195,19 +195,22 @@ pub fn format_fort14(mesh: &Mesh) -> Result<String> {
     let _ = writeln!(out, "{} = Number of land boundaries", land.len());
     let _ = writeln!(out, "{} = Total number of land boundary nodes", land_total);
     for (i, ns) in land.iter().enumerate() {
+        let ibtype = land_ibtype(mesh, ns);
         if let Some(label) = &ns.label {
             let _ = writeln!(
                 out,
-                "{} 0 = Number of nodes for land boundary {} {}",
+                "{} {} = Number of nodes for land boundary {} {}",
                 ns.nodes.len(),
+                ibtype,
                 i + 1,
                 label_marker(ns_index, label)
             );
         } else {
             let _ = writeln!(
                 out,
-                "{} 0 = Number of nodes for land boundary {}",
+                "{} {} = Number of nodes for land boundary {}",
                 ns.nodes.len(),
+                ibtype,
                 i + 1
             );
         }

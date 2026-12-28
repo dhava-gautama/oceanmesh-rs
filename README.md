@@ -38,14 +38,14 @@ GeoData ──► EdgeFx ──► MeshGen ──► Mesh
 
 | Model / framework | Format | Notes |
 | --- | --- | --- |
-| ADCIRC | `fort.14` | Legacy open/land boundary sections; depth positive down; lossless round-trip |
-| SCHISM | `.gr3` | Nodestring boundary section with signed open-boundary first node; depth positive down |
+| ADCIRC | `fort.14` | NOPE/NETA and NBOU/NVEL boundary sections; mainland `IBTYPE = 0`, islands `IBTYPE = 1`; depth positive down |
+| SCHISM | `.gr3` | SCHISM hgrid boundary sections; depth positive down |
 | Delft3D-FM / QGIS (MDAL) / uxarray | CF/UGRID 1.0 `.nc` | Node/face/edge coordinates and connectivity, CRS metadata, depth + elevation |
-| FVCOM | `*_grd.dat`, `*_dep.dat`, `*_obc.dat` | 1-based grid, `X Y depth` depth file, open-boundary node list |
-| MIKE 21 | `.mesh` | `[MESH]`/`[NODES]`/`[ELEMENTS]`/`[BOUNDARIES]`; type 1 land, type 2 open |
+| FVCOM | `*_grd.dat`, `*_dep.dat`, `*_obc.dat` | FVCOM `*_grd.dat` cells then nodes; `X Y depth` depth file; open-boundary node list |
+| MIKE 21 | `.mesh` | DHI MIKE 21 ASCII header and node boundary codes; 1 land, 2+ open |
 | WAVEWATCH III | `.msh` (+ `.obc`) | Gmsh 2.2 physical tags for open/land boundaries + `UGOBCFILE` open-boundary nodes |
 | SWAN | `.fort.14`, `.node`+`.ele`, open-boundary `.swan` | Triangle `.node`/`.ele` with depth attribute and boundary markers |
-| SMS / TUFLOW FV | `.2dm` | `MESH2D` with `E3T`, `ND`, and `NS` records; lossless round-trip |
+| SMS / TUFLOW FV | `.2dm` | SMS `MESH2D` with `E3T`, `ND`, and terminal-negative `NS` records |
 | Thetis / Firedrake | `.msh` | Gmsh 2.2 ASCII with physical boundary groups |
 
 `oceanmesh-rs` builds unstructured triangular meshes. Structured-grid frameworks such as MOM6/CROCODILE or CROCO/ROMS use separate curvilinear grid generators.
@@ -169,7 +169,7 @@ ll.write_fort14("merak_anyer.fort.14")
 ll.write_ugrid("merak_anyer_ugrid.nc")
 ```
 
-`mesh.quality()` reports the Beckmann–Haidvogel topographic slope factor `rx0` (maximum and mean of `|h_i − h_j| / (h_i + h_j)` over wet edges), `cfl_dt = min(edge_length) / sqrt(g · H_max)`, and the usual angle/area/skewness statistics. `mesh.smooth_bathymetry(max_rx0=..., max_iter=..., preserve_boundary=False)` adjusts only wet-node `z` values using deterministic log-depth cyclic projections (dry nodes and mesh geometry are untouched) until `rx0 <= max_rx0`, returning `initial_rx0`, `final_rx0`, `iterations`, `converged`, and `max_change_m`.
+`mesh.quality()` reports the Beckmann–Haidvogel topographic slope factor `rx0` (maximum and mean of `|h_i − h_j| / (h_i + h_j)` over wet edges), the minimum gravity-wave CFL timestep over mesh edges, and angle/area/skewness statistics. `mesh.smooth_bathymetry(max_rx0=..., max_iter=..., preserve_boundary=False)` adjusts only wet-node `z` values using deterministic log-depth cyclic projections (dry nodes and mesh geometry are untouched) until `rx0 <= max_rx0`, returning `initial_rx0`, `final_rx0`, `iterations`, `converged`, and `max_change_m`.
 
 Fine local raster windows can be combined with the regional mosaic without exceeding the pixel cap, and hybrid vector-coastline (`land_path`) + topobathy domains are supported:
 
@@ -268,7 +268,7 @@ mesh = MeshGen(geodata, edgefx, max_iter=18, seed=42).generate(progress=print)
 fv = mesh.optimize_fv(max_iter=6)          # obtuse flips + CVT smoothing, constraints locked
 mesh.sample_bathymetry(geodata)
 mesh.smooth_bathymetry(max_rx0=0.25, max_iter=400)
-print(mesh.quality())                      # obtuse_fraction, fv_orthogonality_*, rx0, cfl_dt
+print(mesh.quality())                      # obtuse_fraction, severely_obtuse_fraction, rx0, cfl_dt
 
 subset = mesh.clip(port_polygon, crs="EPSG:4326")  # valid 2-manifold sub-mesh
 mesh.explore("merak_port_explore.html")           # self-contained HTML diagnostics
@@ -277,8 +277,10 @@ mesh.explore("merak_port_explore.html")           # self-contained HTML diagnost
 - **Auto-CRS inputs:** `RefinementZone` and `ConstraintLine` accept WGS84 lon/lat NumPy arrays, Shapely geometries, GeoJSON, or dicts with an optional `crs="EPSG:4326"`; there is no manual reprojection step.
 - **Named open boundaries:** `OpenBoundary` / dict / `(geometry, label)` entries tag distinct open-boundary sections (`south_sunda_strait`, `north_java_sea`, ...). Labels are stored on `Nodestring.label` and preserved through `fort.14`, `.gr3`, Gmsh `.msh`, MIKE 21 `.mesh`, and CF/UGRID NetCDF (`mesh2d_nodestring_nodes`, `mesh2d_nodestring_type`, `mesh2d_nodestring_label`).
 - **Nodal raster sampling:** `mesh.sample_raster(tiles_or_vrt, fill="mean")` reuses the windowed multi-tile loader to interpolate Manning's `n`, roughness, or land-cover rasters onto mesh nodes with numeric/mean/median/`None` nodata fallbacks.
-- **Finite-volume diagnostics and cleanup:** `mesh.quality()` reports `max_angle_deg`, `obtuse_count`, `obtuse_fraction`, cell-centroid orthogonality deviation (`fv_orthogonality_mean_deg` / `fv_orthogonality_max_deg`), and dimensionless circumcenter-to-centroid offsets. `mesh.optimize_fv(...)` (or `MeshGen(fv_optimize=True)`) deterministically flips obtuse edges and smooths free interior nodes while locking boundary and PSLG constraint edges.
+- **Finite-volume diagnostics and cleanup:** `mesh.quality()` counts triangles with a maximum angle >90° in `obtuse_count`/`obtuse_fraction` and >120° in `severely_obtuse_count`/`severely_obtuse_fraction`. It also reports cell-centroid orthogonality deviation and circumcenter-to-centroid offsets. `mesh.optimize_fv(...)` (or `MeshGen(fv_optimize=True)`) deterministically flips obtuse edges and smooths free interior nodes while locking boundary and PSLG constraint edges.
 - **Sub-mesh clipping and interactive diagnostics:** `mesh.clip(polygon, crs=...)` returns a valid 2-manifold sub-mesh with rebuilt open/land nodestrings, preserved elevation/constraint tags/CRS; `mesh.explore(...)` writes a self-contained HTML viewer colored by min/max angle, `rx0`, or `cfl_dt` with constraint overlays; `MeshGen.generate(progress=callback)` reports `resample`, `poisson`, `relax`, and `finalize` events.
+
+The pinned grid limiter lowers oversized cells monotonically while preserving pinned boundary values. Edge sizing applies gradient limiting again after the CFL bound; wavelength sizing floors dry-land depth at 1 m. Mesh quality and CFL sizing use the same gravity-wave speed convention. The Gmsh reader follows boundary lines through multi-way junctions. Heavy Rust sizing, mesh generation, smoothing, optimization, and file I/O release the Python GIL; progress callbacks briefly reacquire it.
 
 ![Merak Port nested Sunda Strait mesh](https://raw.githubusercontent.com/dhava-gautama/oceanmesh-rs/main/docs/images/merak_port_nested_mesh.png)
 
@@ -368,7 +370,7 @@ Every generated mesh is checked against hard invariants in Rust (`proptest`) and
 - Byte-for-byte deterministic output for a fixed seed.
 - Lossless round-trips for ADCIRC `fort.14`, SCHISM `.gr3`, and SMS `.2dm`.
 - Model-exporter schema and round-trip tests for UGRID 1.0, FVCOM, MIKE 21, Triangle `.node`/`.ele`, WW3 open boundaries, and Gmsh tags.
-- Independent third-party reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 parsed and topology-checked with `xugrid` (and `uxarray` when installed), Gmsh 2.2 `.msh` read with `meshio` (nodes, triangles, boundary lines, physical tags), and strict independent parsers/schema assertions for SMS `.2dm`, ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM, MIKE 21, Triangle, WW3 `.obc`, and SWAN boundaries.
+- Independent reader validation (`tests/test_third_party_readers.py`): CF/UGRID 1.0 with `xugrid` (and `uxarray` when installed), Gmsh 2.2 with `meshio`, MIKE 21 `.mesh` with `mikeio`, plus strict independent checks against the SCHISM `.gr3`, FVCOM `*_grd.dat`, SMS `.2dm`, and ADCIRC `fort.14` specifications, including mainland `IBTYPE = 0` and island `IBTYPE = 1`.
 - Localized refinement zones (polygon/polyline `h_target` and transition buffers with global gradient limits), hard constraint preservation through relaxation/cleanup with tagged groups, and wide-domain true geodesic edge-length accuracy under stereographic scale correction (`tests/test_v02_features.py`, Rust `proptest`/unit tests, and CLI `generate` integration tests).
 - Nested multi-resolution sizing with cross-patch `|∇h| <= grade` checks and fixed-seed determinism, auto-CRS `RefinementZone`/`ConstraintLine` inputs, named open-boundary label round-trips across `fort.14`/`.gr3`/`.msh`/MIKE 21/UGRID, multi-tile `sample_raster` nodata fallbacks, FV diagnostics and constraint-safe `optimize_fv`, planar/geographic `clip`, self-contained `explore` HTML, and progress callbacks (`tests/test_v03_features.py`, Rust unit/`proptest`, and CLI v0.3 integration test).
 - CLI integration tests for `generate` (TOML/JSON), `info`, `validate`, and `convert` (including new ASCII formats).

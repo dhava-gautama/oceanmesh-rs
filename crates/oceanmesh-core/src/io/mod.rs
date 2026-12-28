@@ -217,73 +217,20 @@ pub(crate) fn parse_tokens(line: &str, context: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// Parse a boundary section in either modern nodestring format or the legacy
-/// open/land boundary layout. Node ids are 1-based externally.
+/// Parse ADCIRC/SCHISM NOPE/NETA and NBOU/NVEL boundary sections.
 pub(crate) fn parse_boundary_tokens(tokens: &[i64], n_nodes: usize) -> Result<Vec<Nodestring>> {
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(ns) = try_modern_nodestrings(tokens, n_nodes) {
-        return Ok(ns);
-    }
-    if let Some(ns) = try_legacy_boundaries(tokens, n_nodes) {
+    if let Some(ns) = try_adcirc_boundaries(tokens, n_nodes) {
         return Ok(ns);
     }
     Err(MeshError::Parse(
-        "could not parse boundary nodestrings/boundary sections".into(),
+        "invalid ADCIRC/SCHISM boundary sections".into(),
     ))
 }
 
-fn try_modern_nodestrings(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestring>> {
-    let nst = *tokens.first()?;
-    if !(0..=10_000_000).contains(&nst) {
-        return None;
-    }
-    let mut pos = 1usize;
-    let mut out = Vec::with_capacity(nst as usize);
-    for _ in 0..nst {
-        let npts = *tokens.get(pos)?;
-        if npts <= 0 {
-            return None;
-        }
-        pos += 1;
-        let npts_usize = usize::try_from(npts).ok()?;
-        if pos.checked_add(npts_usize)? > tokens.len() {
-            return None;
-        }
-        let ids = &tokens[pos..pos + npts_usize];
-        let first = *ids.first()?;
-        if first == 0 {
-            return None;
-        }
-        let tag = if first < 0 {
-            BoundaryTag::Open
-        } else {
-            BoundaryTag::Land
-        };
-        let mut nodes = Vec::with_capacity(npts_usize);
-        for &raw in ids {
-            let id = raw.unsigned_abs() as usize;
-            if id == 0 || id > n_nodes {
-                return None;
-            }
-            nodes.push((id - 1) as u32);
-        }
-        out.push(Nodestring {
-            tag,
-            nodes,
-            label: None,
-        });
-        pos += npts_usize;
-    }
-    if pos == tokens.len() {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestring>> {
+fn try_adcirc_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestring>> {
     let mut pos = 0usize;
     let take = |pos: &mut usize| -> Option<i64> {
         let v = *tokens.get(*pos)?;
@@ -291,11 +238,12 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
         Some(v)
     };
     let nope = take(&mut pos)?;
-    let _neta = take(&mut pos)?;
+    let neta = take(&mut pos)?;
     if nope < 0 {
         return None;
     }
     let mut out = Vec::new();
+    let mut open_total = 0usize;
     for _ in 0..nope {
         let nvdll = take(&mut pos)?;
         if nvdll <= 0 {
@@ -314,17 +262,22 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
             nodes.push((id - 1) as u32);
         }
         pos += n;
+        open_total += n;
         out.push(Nodestring {
             tag: BoundaryTag::Open,
             nodes,
             label: None,
         });
     }
+    if open_total as i64 != neta {
+        return None;
+    }
     let nbou = take(&mut pos)?;
-    let _nvel = take(&mut pos)?;
+    let nvel = take(&mut pos)?;
     if nbou < 0 {
         return None;
     }
+    let mut land_total = 0usize;
     for _ in 0..nbou {
         let nvell = take(&mut pos)?;
         let ibtype = take(&mut pos)?;
@@ -332,6 +285,7 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
             return None;
         }
         let n = usize::try_from(nvell).ok()?;
+        land_total += n;
         let row_width = match ibtype {
             3 | 13 | 23 => 3usize,
             4 | 24 => 5usize,
@@ -351,7 +305,7 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
                 take(&mut pos)?;
             }
         }
-        if (!out.is_empty() || nbou > 0) && nodes.len() >= 2 {
+        if nodes.len() >= 2 {
             out.push(Nodestring {
                 tag: BoundaryTag::Land,
                 nodes,
@@ -359,10 +313,47 @@ fn try_legacy_boundaries(tokens: &[i64], n_nodes: usize) -> Option<Vec<Nodestrin
             });
         }
     }
-    if pos == tokens.len() {
+    if pos == tokens.len() && land_total as i64 == nvel {
         Some(out)
     } else {
         None
+    }
+}
+
+/// A closed clockwise land loop bounds an island (the wet domain lies left).
+pub(crate) fn land_ibtype(mesh: &Mesh, ns: &Nodestring) -> i64 {
+    let ring = if ns.nodes.len() > 1 && ns.nodes.first() == ns.nodes.last() {
+        &ns.nodes[..ns.nodes.len() - 1]
+    } else {
+        &ns.nodes[..]
+    };
+    if ring.len() < 3 {
+        return 0;
+    }
+    let edges: std::collections::BTreeSet<_> = mesh
+        .boundary_edges()
+        .into_iter()
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .collect();
+    let first = ring[0];
+    let last = *ring.last().unwrap();
+    if !edges.contains(&(first.min(last), first.max(last))) {
+        return 0;
+    }
+    let area: f64 = ring
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| {
+            let b = ring[(i + 1) % ring.len()];
+            let p = mesh.nodes[a as usize];
+            let q = mesh.nodes[b as usize];
+            p.x * q.y - q.x * p.y
+        })
+        .sum();
+    if area < 0.0 {
+        1
+    } else {
+        0
     }
 }
 
@@ -396,14 +387,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modern_and_legacy_boundary_parsers_agree() {
-        let modern = [2, 3, -1, 2, 3, 3, 4, 5, 6];
-        let ns = parse_boundary_tokens(&modern, 6).unwrap();
-        assert_eq!(ns.len(), 2);
-        assert_eq!(ns[0].tag, BoundaryTag::Open);
-        assert_eq!(ns[0].nodes, vec![0, 1, 2]);
-        assert_eq!(ns[1].tag, BoundaryTag::Land);
-
+    fn canonical_boundary_sections_parse() {
         let legacy = [1, 3, 3, 1, 2, 3, 1, 3, 3, 0, 4, 5, 6];
         let ns = parse_boundary_tokens(&legacy, 6).unwrap();
         assert_eq!(ns.len(), 2);

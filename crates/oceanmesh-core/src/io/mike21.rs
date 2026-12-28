@@ -1,27 +1,4 @@
-//! DHI MIKE 21 Flow Model FM `.mesh` ASCII reader and writer.
-//!
-//! Layout (deterministic, 1-based node/element IDs):
-//!
-//! ```text
-//! [MESH]
-//! version = 1.0
-//! node_count = N
-//! element_count = M
-//! boundary_count = B
-//!
-//! [NODES]
-//! id x y z
-//!
-//! [ELEMENTS]
-//! id n1 n2 n3
-//!
-//! [BOUNDARIES]
-//! boundary_id type_code n_nodes node_1 ... node_n
-//! ```
-//!
-//! Boundary type codes follow the MIKE 21 convention: `1` = land boundary,
-//! `2` = open boundary. Node `z` is bed elevation (positive up) by default;
-//! passing `positive_down = true` writes depths instead.
+//! DHI MIKE 21 FM ASCII `.mesh` reader and writer.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -29,49 +6,64 @@ use std::path::Path;
 
 use crate::error::{MeshError, Result};
 use crate::geometry::Point;
-use crate::io::{
-    fmt_f64, label_marker, parse_f64, parse_i64, parse_label_marker, read_text,
-    strip_inline_comment, write_text,
-};
+use crate::io::{fmt_f64, parse_f64, parse_i64, read_text, write_text};
 use crate::mesh::{BoundaryTag, Mesh, Nodestring};
 
 pub const LAND_BOUNDARY_TYPE: u8 = 1;
 pub const OPEN_BOUNDARY_TYPE: u8 = 2;
 
-/// Format MIKE 21 `.mesh` ASCII. `positive_down = false` writes bed elevation
-/// (standard MIKE mesh z coordinate); `true` writes positive-down depths.
 pub fn format_mike21(mesh: &Mesh, positive_down: bool) -> Result<String> {
-    if mesh.nodes.len() != mesh.z.len() {
+    format_with_projection(mesh, positive_down, "NON-UTM")
+}
+
+/// Projection must be a DHI projection string matching the supplied coordinates.
+pub fn format_with_projection(
+    mesh: &Mesh,
+    positive_down: bool,
+    projection: &str,
+) -> Result<String> {
+    if mesh.nodes.len() != mesh.z.len() || projection.trim().is_empty() || projection.contains('\n')
+    {
         return Err(MeshError::InvalidInput(
-            "mesh nodes and elevation arrays differ in length".into(),
+            "invalid MIKE mesh nodes or projection".into(),
         ));
     }
-    let boundaries: Vec<&Nodestring> = mesh
+    let mut codes = vec![0u32; mesh.nodes.len()];
+    for ns in mesh
         .nodestrings
         .iter()
-        .filter(|ns| ns.nodes.len() >= 2)
-        .collect();
+        .filter(|ns| ns.tag == BoundaryTag::Land)
+    {
+        for &node in &ns.nodes {
+            codes[node as usize] = 1;
+        }
+    }
+    let mut open_code = 2u32;
+    for ns in mesh
+        .nodestrings
+        .iter()
+        .filter(|ns| ns.tag == BoundaryTag::Open)
+    {
+        for &node in &ns.nodes {
+            codes[node as usize] = open_code;
+        }
+        open_code += 1;
+    }
     let mut out = String::new();
-    let _ = writeln!(out, "[MESH]");
-    let _ = writeln!(out, "version = 1.0");
-    let _ = writeln!(out, "node_count = {}", mesh.nodes.len());
-    let _ = writeln!(out, "element_count = {}", mesh.elements.len());
-    let _ = writeln!(out, "boundary_count = {}", boundaries.len());
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[NODES]");
+    let _ = writeln!(out, "100079 1000 {} {}", mesh.nodes.len(), projection);
     for (i, (p, &z)) in mesh.nodes.iter().zip(&mesh.z).enumerate() {
         let zv = if positive_down { -z } else { z };
         let _ = writeln!(
             out,
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             i + 1,
             fmt_f64(p.x),
             fmt_f64(p.y),
-            fmt_f64(zv)
+            fmt_f64(zv),
+            codes[i]
         );
     }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[ELEMENTS]");
+    let _ = writeln!(out, "{} 3 21", mesh.elements.len());
     for (i, tri) in mesh.elements.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -82,239 +74,154 @@ pub fn format_mike21(mesh: &Mesh, positive_down: bool) -> Result<String> {
             tri[2] + 1
         );
     }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "[BOUNDARIES]");
-    for (i, ns) in boundaries.iter().enumerate() {
-        let code = match ns.tag {
-            BoundaryTag::Open => OPEN_BOUNDARY_TYPE,
-            BoundaryTag::Land => LAND_BOUNDARY_TYPE,
-        };
-        let _ = write!(out, "{} {} {}", i + 1, code, ns.nodes.len());
-        for &node in &ns.nodes {
-            let _ = write!(out, " {}", node + 1);
-        }
-        if let Some(label) = &ns.label {
-            let _ = write!(out, " # {}", label_marker(i, label));
-        }
-        out.push('\n');
-    }
     Ok(out)
 }
 
-/// Write MIKE 21 `.mesh` with bed elevation (positive up) nodes.
 pub fn write(path: &Path, mesh: &Mesh) -> Result<()> {
     write_with_sign(path, mesh, false)
 }
 
-/// Write MIKE 21 `.mesh` with an explicit sign convention:
-/// `positive_down = false` writes elevation, `true` writes depth.
 pub fn write_with_sign(path: &Path, mesh: &Mesh, positive_down: bool) -> Result<()> {
-    let content = format_mike21(mesh, positive_down)?;
-    write_text(path, &content)
+    write_with_projection(path, mesh, positive_down, "NON-UTM")
 }
 
-fn parse_count_map(line: &str) -> Option<(&str, &str)> {
-    line.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
+pub fn write_with_projection(
+    path: &Path,
+    mesh: &Mesh,
+    positive_down: bool,
+    projection: &str,
+) -> Result<()> {
+    write_text(
+        path,
+        &format_with_projection(mesh, positive_down, projection)?,
+    )
 }
 
 pub fn read(path: &Path) -> Result<Mesh> {
-    let text = read_text(path)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let mut section = String::new();
-    let mut expected_nodes: Option<usize> = None;
-    let mut expected_elements: Option<usize> = None;
-    let mut expected_boundaries: Option<usize> = None;
-    let mut nodes: Vec<Point> = Vec::new();
-    let mut z: Vec<f64> = Vec::new();
-    let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut raw_elements: Vec<[i64; 3]> = Vec::new();
-    let mut raw_boundaries: Vec<(BoundaryTag, Vec<i64>)> = Vec::new();
-    let mut label_map: BTreeMap<usize, String> = BTreeMap::new();
-
-    for raw_line in &lines {
-        if let Some((idx, label)) = parse_label_marker(raw_line) {
-            label_map.insert(idx, label);
-        }
-        let line = strip_inline_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_ascii_uppercase();
-            continue;
-        }
-        match section.as_str() {
-            "MESH" => {
-                if let Some((key, value)) = parse_count_map(line) {
-                    match key.to_ascii_lowercase().as_str() {
-                        "node_count" => {
-                            expected_nodes = Some(parse_i64(value, "MIKE node_count")? as usize)
-                        }
-                        "element_count" => {
-                            expected_elements =
-                                Some(parse_i64(value, "MIKE element_count")? as usize)
-                        }
-                        "boundary_count" => {
-                            expected_boundaries =
-                                Some(parse_i64(value, "MIKE boundary_count")? as usize)
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "NODES" => {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                if tokens.len() < 4 {
-                    return Err(MeshError::Parse(format!("bad MIKE 21 node line '{line}'")));
-                }
-                let id = parse_i64(tokens[0], "MIKE node id")?;
-                let x = parse_f64(tokens[1], "MIKE node x")?;
-                let y = parse_f64(tokens[2], "MIKE node y")?;
-                let zv = parse_f64(tokens[3], "MIKE node z")?;
-                if id_map.insert(id, nodes.len()).is_some() {
-                    return Err(MeshError::Parse(format!("duplicate MIKE node id {id}")));
-                }
-                nodes.push(Point::new(x, y));
-                z.push(zv);
-            }
-            "ELEMENTS" => {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                if tokens.len() < 4 {
-                    return Err(MeshError::Parse(format!(
-                        "bad MIKE 21 element line '{line}'"
-                    )));
-                }
-                raw_elements.push([
-                    parse_i64(tokens[1], "MIKE element n1")?,
-                    parse_i64(tokens[2], "MIKE element n2")?,
-                    parse_i64(tokens[3], "MIKE element n3")?,
-                ]);
-            }
-            "BOUNDARIES" => {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                if tokens.len() < 4 {
-                    return Err(MeshError::Parse(format!(
-                        "bad MIKE 21 boundary line '{line}'"
-                    )));
-                }
-                let code = parse_i64(tokens[1], "MIKE boundary type")?;
-                let tag = match code {
-                    c if c == OPEN_BOUNDARY_TYPE as i64 => BoundaryTag::Open,
-                    c if c == LAND_BOUNDARY_TYPE as i64 => BoundaryTag::Land,
-                    _ => {
-                        return Err(MeshError::Parse(format!(
-                            "unsupported MIKE boundary type code {code}"
-                        )))
-                    }
-                };
-                let count = parse_i64(tokens[2], "MIKE boundary node count")?;
-                let n = usize::try_from(count)
-                    .map_err(|_| MeshError::Parse("negative MIKE boundary count".into()))?;
-                if tokens.len() < 3 + n {
-                    return Err(MeshError::Parse(format!(
-                        "MIKE boundary line '{line}' lists fewer nodes than declared"
-                    )));
-                }
-                let mut ids = Vec::with_capacity(n);
-                for token in &tokens[3..3 + n] {
-                    ids.push(parse_i64(token, "MIKE boundary node id")?);
-                }
-                raw_boundaries.push((tag, ids));
-            }
-            _ => {}
-        }
-    }
-    if let Some(n) = expected_nodes {
-        if n != nodes.len() {
-            return Err(MeshError::Parse(format!(
-                "MIKE node_count {n} does not match {} parsed nodes",
-                nodes.len()
-            )));
-        }
-    }
-    if let Some(n) = expected_elements {
-        if n != raw_elements.len() {
-            return Err(MeshError::Parse(format!(
-                "MIKE element_count {n} does not match {} parsed elements",
-                raw_elements.len()
-            )));
-        }
-    }
-    if let Some(n) = expected_boundaries {
-        if n != raw_boundaries.len() {
-            return Err(MeshError::Parse(format!(
-                "MIKE boundary_count {n} does not match {} parsed boundaries",
-                raw_boundaries.len()
-            )));
-        }
-    }
-    let map_node = |ext: i64| -> Result<u32> {
-        id_map
-            .get(&ext)
-            .map(|&idx| idx as u32)
-            .ok_or_else(|| MeshError::Parse(format!("MIKE 21 file references unknown node {ext}")))
-    };
-    let mut elements = Vec::with_capacity(raw_elements.len());
-    for tri in raw_elements {
-        elements.push([map_node(tri[0])?, map_node(tri[1])?, map_node(tri[2])?]);
-    }
-    let mut nodestrings = Vec::with_capacity(raw_boundaries.len());
-    for (bi, (tag, ids)) in raw_boundaries.into_iter().enumerate() {
-        let mut ns = Vec::with_capacity(ids.len());
-        for id in ids {
-            ns.push(map_node(id)?);
-        }
-        nodestrings.push(Nodestring {
-            tag,
-            nodes: ns,
-            label: label_map.get(&bi).cloned(),
-        });
-    }
-    let mut mesh = Mesh::new("MIKE 21 mesh", nodes, z, elements).map_err(MeshError::Parse)?;
-    mesh.nodestrings = nodestrings;
-    Ok(mesh)
+    parse(&read_text(path)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn sample_mesh() -> Mesh {
-        let nodes = vec![
-            Point::new(0.0, 0.0),
-            Point::new(1.0, 0.0),
-            Point::new(1.0, 1.0),
-            Point::new(0.0, 1.0),
-        ];
-        let elements = vec![[0, 1, 2], [0, 2, 3]];
-        let mut mesh = Mesh::new("mike", nodes, vec![-5.0, -10.0, -15.0, -20.0], elements).unwrap();
-        mesh.nodestrings = vec![
-            Nodestring {
-                tag: BoundaryTag::Open,
-                nodes: vec![0, 1],
-                label: None,
-            },
-            Nodestring {
-                tag: BoundaryTag::Land,
-                nodes: vec![1, 2, 3],
-                label: None,
-            },
-        ];
-        mesh
+pub fn parse(text: &str) -> Result<Mesh> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let header = lines
+        .first()
+        .ok_or_else(|| MeshError::Parse("empty MIKE mesh".into()))?;
+    let head: Vec<&str> = header.split_whitespace().collect();
+    if head.len() < 4 {
+        return Err(MeshError::Parse("invalid MIKE mesh header".into()));
     }
-
-    #[test]
-    fn mike21_format_contains_expected_sections_and_type_codes() {
-        let mesh = sample_mesh();
-        let text = format_mike21(&mesh, false).unwrap();
-        assert!(text.contains(
-            "[MESH]\nversion = 1.0\nnode_count = 4\nelement_count = 2\nboundary_count = 2\n"
+    parse_i64(head[0], "MIKE EUM type")?;
+    parse_i64(head[1], "MIKE EUM unit")?;
+    let np = usize::try_from(parse_i64(head[2], "MIKE node count")?)
+        .map_err(|_| MeshError::Parse("negative MIKE node count".into()))?;
+    if lines.len() < np + 2 {
+        return Err(MeshError::Parse("truncated MIKE node table".into()));
+    }
+    let mut nodes = Vec::with_capacity(np);
+    let mut z = Vec::with_capacity(np);
+    let mut codes = Vec::with_capacity(np);
+    let mut ids = BTreeMap::new();
+    for line in &lines[1..=np] {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() != 5 {
+            return Err(MeshError::Parse(
+                "MIKE node row must have five columns".into(),
+            ));
+        }
+        let id = parse_i64(t[0], "MIKE node id")?;
+        if ids.insert(id, nodes.len()).is_some() {
+            return Err(MeshError::Parse("duplicate MIKE node id".into()));
+        }
+        nodes.push(Point::new(
+            parse_f64(t[1], "MIKE x")?,
+            parse_f64(t[2], "MIKE y")?,
         ));
-        assert!(text.contains("[NODES]\n1 0 0 -5\n"));
-        assert!(text.contains("[ELEMENTS]\n1 1 2 3\n"));
-        assert!(text.contains("[BOUNDARIES]\n1 2 2 1 2\n2 1 3 2 3 4\n"));
-        let depth_text = format_mike21(&mesh, true).unwrap();
-        assert!(depth_text.contains("\n1 0 0 5\n"));
-        assert!(depth_text.contains("\n4 0 1 20\n"));
+        z.push(parse_f64(t[3], "MIKE z")?);
+        codes.push(parse_i64(t[4], "MIKE boundary code")?);
     }
+    let eh: Vec<&str> = lines[np + 1].split_whitespace().collect();
+    if eh.len() != 3 || eh[1] != "3" || eh[2] != "21" {
+        return Err(MeshError::Parse("invalid MIKE element header".into()));
+    }
+    let ne = usize::try_from(parse_i64(eh[0], "MIKE element count")?)
+        .map_err(|_| MeshError::Parse("negative MIKE element count".into()))?;
+    if lines.len() != np + ne + 2 {
+        return Err(MeshError::Parse("MIKE element count mismatch".into()));
+    }
+    let mut elements = Vec::with_capacity(ne);
+    for (i, line) in lines[np + 2..].iter().enumerate() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() != 4 || parse_i64(t[0], "MIKE element id")? != (i + 1) as i64 {
+            return Err(MeshError::Parse("invalid MIKE element row".into()));
+        }
+        let mut tri = [0u32; 3];
+        for k in 0..3 {
+            let id = parse_i64(t[k + 1], "MIKE element node")?;
+            tri[k] = *ids
+                .get(&id)
+                .ok_or_else(|| MeshError::Parse("MIKE element references unknown node".into()))?
+                as u32;
+        }
+        elements.push(tri);
+    }
+    let mut mesh = Mesh::new("MIKE 21 mesh", nodes, z, elements).map_err(MeshError::Parse)?;
+    let boundary: std::collections::BTreeSet<_> = mesh
+        .boundary_edges()
+        .into_iter()
+        .map(|(a, b)| (a.min(b), a.max(b)))
+        .collect();
+    let mut groups: BTreeMap<i64, Vec<(u32, u32)>> = BTreeMap::new();
+    for (a, b) in boundary {
+        let ca = codes[a as usize];
+        let cb = codes[b as usize];
+        let code = if ca >= 2 && ca == cb { ca } else { 1 };
+        groups.entry(code).or_default().push((a, b));
+    }
+    for (code, edges) in groups {
+        let mut remaining: std::collections::BTreeSet<_> = edges.into_iter().collect();
+        while let Some(&(a, b)) = remaining.iter().next() {
+            remaining.remove(&(a, b));
+            let mut chain = vec![a, b];
+            loop {
+                let tail = *chain.last().unwrap();
+                let next = remaining
+                    .iter()
+                    .find(|&&(u, v)| u == tail || v == tail)
+                    .copied();
+                let Some((u, v)) = next else {
+                    break;
+                };
+                remaining.remove(&(u, v));
+                chain.push(if u == tail { v } else { u });
+            }
+            loop {
+                let head = chain[0];
+                let next = remaining
+                    .iter()
+                    .find(|&&(u, v)| u == head || v == head)
+                    .copied();
+                let Some((u, v)) = next else {
+                    break;
+                };
+                remaining.remove(&(u, v));
+                chain.insert(0, if u == head { v } else { u });
+            }
+            if chain.len() > 2 && chain[0] == *chain.last().unwrap() {
+                chain.pop();
+            }
+            mesh.nodestrings.push(Nodestring {
+                tag: if code >= 2 {
+                    BoundaryTag::Open
+                } else {
+                    BoundaryTag::Land
+                },
+                nodes: chain,
+                label: None,
+            });
+        }
+    }
+    Ok(mesh)
 }

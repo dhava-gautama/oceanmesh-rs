@@ -246,7 +246,10 @@ fn chain_nodestrings(
             }
             let mut chain = vec![start];
             let mut prev = start;
-            let mut cur = *adjacency[&start].iter().next().unwrap();
+            let mut cur = *adjacency[&start]
+                .iter()
+                .find(|&&n| !used.contains(&edge_key(start, n)))
+                .unwrap();
             used.insert(edge_key(start, cur));
             loop {
                 chain.push(cur);
@@ -385,4 +388,28 @@ pub fn format_msh(mesh: &Mesh) -> Result<String> {
     }
     let _ = writeln!(out, "$EndElements");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junction_edges_are_chained_once() {
+        let edges = [
+            (BoundaryTag::Land, 0, 2),
+            (BoundaryTag::Land, 1, 2),
+            (BoundaryTag::Land, 2, 3),
+            (BoundaryTag::Land, 2, 4),
+        ];
+        let chains = chain_nodestrings(&edges, &BTreeMap::new());
+        let mut visited = BTreeMap::new();
+        for ns in chains {
+            for pair in ns.nodes.windows(2) {
+                *visited.entry(edge_key(pair[0], pair[1])).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(visited.len(), edges.len());
+        assert!(visited.values().all(|&count| count == 1));
+    }
 }

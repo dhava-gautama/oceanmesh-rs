@@ -52,16 +52,16 @@ def test_ascii_model_exporters_roundtrip_and_signs(
     assert np.array_equal(mike.nodes, mesh.nodes)
     assert np.array_equal(mike.z, mesh.z)
     assert np.array_equal(mike.elements, mesh.elements)
-    assert [ns.tag for ns in mike.nodestrings] == [ns.tag for ns in mesh.nodestrings]
+    assert {ns.tag for ns in mike.nodestrings} == {ns.tag for ns in mesh.nodestrings}
     text = mike_path.read_text()
-    assert "[MESH]" in text and "[NODES]" in text and "[ELEMENTS]" in text
-    assert "[BOUNDARIES]" in text
-    assert "\n1 2 " in text and "\n1 1 " in text
-    first_node = text.split("[NODES]\n", 1)[1].splitlines()[0].split()
+    rows = text.splitlines()
+    assert rows[0].startswith("100079 1000 ")
+    first_node = rows[1].split()
+    assert len(first_node) == 5
     assert float(first_node[3]) == pytest.approx(mesh.z[0])
     depth_path = tmp_path / "annulus_depth.mesh"
     mesh.write_mike21(depth_path, positive_down=True)
-    depth_first = depth_path.read_text().split("[NODES]\n", 1)[1].splitlines()[0].split()
+    depth_first = depth_path.read_text().splitlines()[1].split()
     assert float(depth_first[3]) == pytest.approx(-mesh.z[0])
 
     # FVCOM bundle: depth-positive-down _dep.dat (X Y H), 1-based grid, OBC list.
@@ -294,6 +294,7 @@ def test_rx0_cfl_diagnostics_and_bathymetry_smoothing(annulus_geodata: GeoData) 
     assert q["rx0"] == q["rx0_max"]
     assert q["rx0_mean"] <= q["rx0"] + 1e-12
     assert np.isfinite(q["cfl_dt"]) and q["cfl_dt"] > 0.0
+    assert mesh.quality(dt=q["cfl_dt"])["cfl_max"] <= 1.0 + 1e-9
 
     smoothed = mesh.copy()
     report = smoothed.smooth_bathymetry(max_rx0=0.2, max_iter=2000)

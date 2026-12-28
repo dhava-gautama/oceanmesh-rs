@@ -634,7 +634,7 @@ pub fn shoreline_distance_size(
     })
 }
 
-/// Wavelength / bathymetry sizing: `h = T * sqrt(g * max(|z|, 1)) / wl`.
+/// Wavelength / bathymetry sizing: `h = T * sqrt(g * max(-z, 1)) / wl`.
 pub fn wavelength_size(
     grid: &SizeGrid,
     elevation: &SizeGrid,
@@ -661,7 +661,7 @@ pub fn wavelength_size(
             if !z.is_finite() {
                 return f64::NAN;
             }
-            let depth = z.abs().max(1.0);
+            let depth = (-z).max(1.0);
             let celerity = (GRAVITY * depth).sqrt();
             period * celerity / wl
         })
@@ -1219,6 +1219,10 @@ mod tests {
         let sizes = wavelength_size(&grid, &elev, 50.0, None).unwrap();
         let expected = M2_PERIOD_SECONDS * (GRAVITY * 100.0_f64).sqrt() / 50.0;
         assert!((sizes.values[0] - expected).abs() < 1e-9);
+        elev.values[1] = 100.0;
+        let sizes = wavelength_size(&grid, &elev, 50.0, None).unwrap();
+        let shallow = M2_PERIOD_SECONDS * GRAVITY.sqrt() / 50.0;
+        assert!((sizes.values[1] - shallow).abs() < 1e-9);
     }
 
     #[test]

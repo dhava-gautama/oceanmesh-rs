@@ -20,7 +20,8 @@ pub fn parse(text: &str) -> Result<Mesh> {
     let mut z: Vec<f64> = Vec::new();
     let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
     let mut raw_elements: Vec<[i64; 3]> = Vec::new();
-    let mut raw_nodestrings: Vec<(BoundaryTag, Vec<i64>)> = Vec::new();
+    let mut raw_nodestrings: Vec<(BoundaryTag, Vec<i64>, Option<String>)> = Vec::new();
+    let mut pending_ns: Vec<i64> = Vec::new();
     let mut title = "SMS 2DM mesh".to_string();
 
     for raw_line in text.lines() {
@@ -75,33 +76,33 @@ pub fn parse(text: &str) -> Result<Mesh> {
                 )));
             }
             "NS" => {
-                if tokens.len() < 4 {
-                    return Err(MeshError::Parse(format!(
-                        ".2dm NS line '{}' is too short",
-                        line
-                    )));
+                for (position, tok) in tokens[1..].iter().enumerate() {
+                    let id = parse_i64(tok, ".2dm nodestring node")?;
+                    match id.cmp(&0) {
+                        std::cmp::Ordering::Greater => pending_ns.push(id),
+                        std::cmp::Ordering::Less => {
+                            pending_ns.push(-id);
+                            if pending_ns.len() < 2 {
+                                return Err(MeshError::Parse(".2dm nodestring too short".into()));
+                            }
+                            let suffix = &tokens[position + 2..];
+                            let tag = if suffix.first() == Some(&"2") {
+                                BoundaryTag::Open
+                            } else {
+                                BoundaryTag::Land
+                            };
+                            let label = suffix
+                                .first()
+                                .filter(|&&name| name != "1" && name != "2")
+                                .map(|name| name.trim_matches('"').to_string());
+                            raw_nodestrings.push((tag, std::mem::take(&mut pending_ns), label));
+                            break;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            return Err(MeshError::Parse("zero .2dm node ID".into()));
+                        }
+                    }
                 }
-                let npts = parse_i64(tokens[2], ".2dm nodestring count")?;
-                if npts <= 0 {
-                    continue;
-                }
-                let n = npts as usize;
-                if tokens.len() < 3 + n {
-                    return Err(MeshError::Parse(format!(
-                        ".2dm NS line '{}' declares {n} nodes but lists fewer",
-                        line
-                    )));
-                }
-                let mut ids = Vec::with_capacity(n);
-                for tok in &tokens[3..3 + n] {
-                    ids.push(parse_i64(tok, ".2dm nodestring node")?);
-                }
-                let tag = if ids[0] < 0 {
-                    BoundaryTag::Open
-                } else {
-                    BoundaryTag::Land
-                };
-                raw_nodestrings.push((tag, ids));
             }
             _ => {}
         }
@@ -110,6 +111,9 @@ pub fn parse(text: &str) -> Result<Mesh> {
         return Err(MeshError::Parse(
             "missing MESH2D header in .2dm file".into(),
         ));
+    }
+    if !pending_ns.is_empty() {
+        return Err(MeshError::Parse("unterminated .2dm nodestring".into()));
     }
     let map_node = |ext: i64| -> Result<u32> {
         id_map
@@ -122,7 +126,7 @@ pub fn parse(text: &str) -> Result<Mesh> {
         elements.push([map_node(tri[0])?, map_node(tri[1])?, map_node(tri[2])?]);
     }
     let mut nodestrings = Vec::with_capacity(raw_nodestrings.len());
-    for (tag, ids) in raw_nodestrings {
+    for (tag, ids, label) in raw_nodestrings {
         let mut ns_nodes = Vec::with_capacity(ids.len());
         for raw in ids {
             ns_nodes.push(map_node(raw.unsigned_abs() as i64)?);
@@ -130,7 +134,7 @@ pub fn parse(text: &str) -> Result<Mesh> {
         nodestrings.push(Nodestring {
             tag,
             nodes: ns_nodes,
-            label: None,
+            label,
         });
     }
     let mut mesh = Mesh::new(title, nodes, z, elements).map_err(MeshError::Parse)?;
@@ -151,7 +155,6 @@ pub fn format_2dm(mesh: &Mesh) -> Result<String> {
     }
     let mut out = String::new();
     let _ = writeln!(out, "MESH2D");
-    let _ = writeln!(out, "TITLE {}", mesh.title);
     for (i, tri) in mesh.elements.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -177,17 +180,32 @@ pub fn format_2dm(mesh: &Mesh) -> Result<String> {
         .iter()
         .filter(|ns| ns.nodes.len() >= 2)
         .collect();
-    for (i, ns) in valid.iter().enumerate() {
-        let _ = write!(out, "NS {} {}", i + 1, ns.nodes.len());
+    for ns in valid {
+        let _ = write!(out, "NS");
         for (k, &node) in ns.nodes.iter().enumerate() {
             let id = node as i64 + 1;
-            if k == 0 && ns.tag == BoundaryTag::Open {
+            if k + 1 == ns.nodes.len() {
                 let _ = write!(out, " {}", -id);
             } else {
                 let _ = write!(out, " {}", id);
             }
         }
+        let _ = write!(out, " {}", if ns.tag == BoundaryTag::Open { 2 } else { 1 });
         out.push('\n');
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_nodestring_and_optional_id_parse() {
+        let text = "MESH2D\nE3T 1 1 2 3 1\nE3T 2 1 3 4 1\nND 1 0 0 -1\nND 2 1 0 -1\nND 3 1 1 -1\nND 4 0 1 -1\nNS 1 2\nNS 3 -4 2\n";
+        let mesh = parse(text).unwrap();
+        assert_eq!(mesh.nodestrings.len(), 1);
+        assert_eq!(mesh.nodestrings[0].tag, BoundaryTag::Open);
+        assert_eq!(mesh.nodestrings[0].nodes, vec![0, 1, 2, 3]);
+    }
 }

@@ -147,7 +147,7 @@ EdgeFx(
 )
 ```
 
-If no size component is selected (and no refinement zones are given), the grid is constant `h0`. Components are combined by elementwise minimum, sanitized, clamped into `[h0, max_el]` (or `[h0, max observed]` when `max_el` is `None`), optionally refined by `refinements`, clamped with the minimum refinement target (`min(h0, h_target)`), gradient-limited, then optionally CFL-limited.
+If no size component is selected (and no refinement zones are given), the grid is constant `h0`. Components are combined by elementwise minimum, sanitized, clamped into `[h0, max_el]` (or `[h0, max observed]` when `max_el` is `None`), optionally refined by `refinements`, clamped with the minimum refinement target (`min(h0, h_target)`), gradient-limited, optionally CFL-limited, and gradient-limited again. Wavelength sizing uses `max(-z, 1 m)` as its depth, including on dry land.
 
 **Nested multi-resolution mode** (`v0.3.0`): when `grid_spacing` is omitted and at least one refinement has `h_target < h0`, `EdgeFx` automatically builds a coarse base grid plus one fine patch grid per refinement zone (or uses explicit `nested_boxes`). Each patch is covered by a halo large enough for a `grade`-limited transition, solved with its refinements, and coupled to the coarser field by a pinned gradient limiter (`_core.NestedSizeGrid.synchronize`) so patch boundaries join continuously and `|∇h| <= grade` holds globally. Explicit `grid_spacing=...` preserves the single-grid path. Sampling returns the finest patch containing the query point and always falls back to the base grid outside patches.
 
@@ -245,7 +245,7 @@ Generation stages:
 | `boundary_loops()` | list of ordered boundary loops |
 | `n_nodes`, `n_elements`, `title` | mesh metadata (`title` is settable) |
 | `total_area()` | sum of triangle areas (m²) |
-| `quality(dt=None)` | dict: area stats, min/median/max angles, min/median/mean quality, max aspect ratio, mean/max skewness, `obtuse_count`/`obtuse_fraction` (>120°), `fv_orthogonality_mean_deg`/`fv_orthogonality_max_deg` (centroid-to-face-normal deviation), `fv_circumcenter_offset_mean`/`fv_circumcenter_offset_max`, `rx0`/`rx0_max`/`rx0_mean`, `cfl_dt` (s), optional CFL min/max when `dt` is given |
+| `quality(dt=None)` | dict: area stats, min/median/max angles, min/median/mean quality, max aspect ratio, mean/max skewness, `obtuse_count`/`obtuse_fraction` (>90°), `severely_obtuse_count`/`severely_obtuse_fraction` (>120°), `fv_orthogonality_mean_deg`/`fv_orthogonality_max_deg` (centroid-to-face-normal deviation), `fv_circumcenter_offset_mean`/`fv_circumcenter_offset_max`, `rx0`/`rx0_max`/`rx0_mean`, `cfl_dt` (s), optional CFL min/max when `dt` is given |
 | `validate()` | `ValidationReport(valid, errors, n_boundary_edges, n_boundary_loops, n_components)` |
 | `orient_ccw()` | fix clockwise triangles in place |
 | `cleanup(smoothing_iterations=8, fix_low_valence=True, flip_slivers=True)` | cleanup report dict |
@@ -278,8 +278,12 @@ Generation stages:
 
 `mesh.quality()` reports two solver-stability diagnostics in addition to geometric quality:
 
+`obtuse_count` and `obtuse_fraction` count triangles whose maximum angle is strictly greater than 90°; `severely_obtuse_count` and `severely_obtuse_fraction` use strictly greater than 120°. Each fraction divides by the number of elements.
+
 - `rx0` (same value as `rx0_max`): Beckmann–Haidvogel topographic slope factor over edges whose two nodes are wet (`z < 0`), `max |h_i − h_j| / (h_i + h_j)` with `h = -z`; `rx0_mean` is the edge mean.
-- `cfl_dt`: explicit gravity-wave timestep `min(edge_length) / sqrt(9.807 · max(mean_wet_depth, 1.0))` across all mesh edges (seconds); always finite and positive.
+- `cfl_dt`: minimum over triangles of `shortest_triangle_edge / mean_node_speed`, where each node speed is `sqrt(9.807 · max(-z, 1)) + sqrt(9.807 / max(-z, 1))` (metres/second). `quality(dt=...)` uses the same speed for its Courant numbers; `SizeGrid.limit_cfl` uses the same node-speed formula.
+
+Heavy Rust sizing, meshing, smoothing, optimization, and mesh file I/O release the Python GIL. `MeshGen.generate(progress=...)` reacquires it for each Python callback; callback exceptions propagate to the caller.
 
 `mesh.smooth_bathymetry(max_rx0=0.2, max_iter=50, preserve_boundary=False)` reduces steep continental-slope/nearshore bathymetry jumps deterministically without touching node coordinates, elements, or nodestrings:
 
@@ -319,14 +323,13 @@ Generation stages:
 
 Format details:
 
-- `fort.14`: legacy ADCIRC open/land boundary sections, grouped open-first then land; nodes numbered 1-based; depth = `-z`. Labeled nodestrings append an ADCIRC-safe `[nodestring i label: ...]` marker to the header line.
-- `.gr3`: SCHISM node/element lines plus nodestring section; first node of an open nodestring is written negative; depth = `-z`. Labeled nodestrings append a `# [nodestring i label: ...]` comment.
-- `.2dm`: `MESH2D`, `E3T`, `ND`, and `NS` lines; `NS` first node negative for open boundaries; elevation stored directly.
-- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2); node/element records are compatible with WAVEWATCH III `READMSH`. Labeled nodestrings are preserved in a Gmsh `$Comments` block of `nodestring <i> label: ... nodes: ...` lines.
-- `mike21`: boundary lines append `# [nodestring i label: ...]` when labeled; unknown labels are ignored by MIKE readers.
+- `fort.14`: ADCIRC open/land boundary sections, grouped open-first then land; nodes numbered 1-based; depth = `-z`; mainland `IBTYPE = 0`, islands `IBTYPE = 1`. Labeled nodestrings append an ADCIRC-safe `[nodestring i label: ...]` marker to the header line.
+- `.gr3`: SCHISM hgrid triangle lines `id 3 n1 n2 n3` and open/land boundary sections; depth = `-z`.
+- `.2dm`: `MESH2D`, `E3T`, `ND`, and `NS n1 n2 ... -last id` lines; ID 1 marks land and 2 marks open boundaries; elevation stored directly.
+- `.msh`: Gmsh 2.2 ASCII; triangles in physical group `ocean`, boundary lines tagged `land_boundary` (physical 1) / `open_boundary` (physical 2); the reader follows all boundary branches at multi-way junctions. Node/element records are compatible with WAVEWATCH III `READMSH`. Labeled nodestrings are preserved in a Gmsh `$Comments` block of `nodestring <i> label: ... nodes: ...` lines.
 - `ww3obc`: comment header plus lines `element_index n_tags tag node_id` (`tag = 2`, 1-based node ids) for WAVEWATCH III `READMSHOBC`.
-- `fvcom`: `Node Number = N` / `Cell Number = M` headers, 1-based nodes and triangles, `_dep.dat` with `X Y depth`, `_obc.dat` with `OBC Node Number = K` and lines `index node_id 1`.
-- `mike21`: `[MESH]` (`version`, `node_count`, `element_count`, `boundary_count`), `[NODES]` (`id x y z`), `[ELEMENTS]` (`id n1 n2 n3`), `[BOUNDARIES]` (`id type n_nodes node...`, type 1 land / 2 open).
+- `fvcom`: `Node Number = N` / `Cell Number = M` headers, 1-based cells followed by nodes (`id x y depth`) in `_grd.dat`, `_dep.dat` with `X Y depth`, `_obc.dat` with `OBC Node Number = K` and lines `index node_id 1`.
+- `mike21`: DHI ASCII header `100079 1000 n_nodes projection`, nodes `id x y z code`, element header `n_elements 3 21`, and triangles `id n1 n2 n3`; node codes are 0 interior, 1 land, 2+ open.
 - `triangle`: `.node` header `N 2 1 1` with `id x y attr marker` (marker 1 open, 2 land, 0 interior); `.ele` header `M 3 0` with `id n1 n2 n3`.
 - SWAN boundary export: comment header plus one row `x1 y1 x2 y2 n_nodes` per open nodestring.
 - UGRID 1.0: `mesh2d` topology variable with `cf_role="mesh_topology"`, `topology_dimension=2`, node/face/edge coordinates, 0-based `mesh2d_face_nodes`/`mesh2d_edge_nodes`/`mesh2d_face_edges` connectivities, CRS variable (`grid_mapping="crs"`), and `mesh2d_depth` / `mesh2d_bed_elevation` / `mesh2d_bathymetry` node variables under `Conventions = "CF-1.8 UGRID-1.0"`. Boundary nodestrings are also written as `mesh2d_nodestring_nodes` (0-based, -1 padded), `mesh2d_nodestring_type` (0 land / 1 open), and, when labeled, `mesh2d_nodestring_label` (UTF-8 character variable) referenced from the topology attributes.
@@ -446,15 +449,16 @@ exterior = [ [0.0, 0.0], [12000.0, 0.0], [12000.0, 12000.0], [0.0, 12000.0] ]
 holes = [ [ [4000.0, 4000.0], [8000.0, 4000.0], [8000.0, 8000.0], [4000.0, 8000.0] ] ]
 ```
 
-Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygons`/`polylines` geometry; each `[[constraints]]` entry accepts `points` and an optional `tag`. With `nested = true` (or automatically when a refinement `h_target < h0`), the CLI builds a coarse regional grid plus one nested patch per refinement with a gradient-limited halo, mirroring Python `EdgeFx`. `open_boundaries` entries may be raw point lists or tables with `points` and an optional `label`; labels are preserved in `fort.14`, `.gr3`, `.msh`, and `.mesh` outputs. `fv_optimize = true` runs `optimize_fv` after meshing (before/after optional elevation interpolation) while protecting boundary and constraint edges. Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, nested status, min/median angles, mean quality, obtuse count, `rx0`, and `cfl_dt`.
+Each `[[refinements]]` entry accepts `h_target`, optional `buffer`, and `polygons`/`polylines` geometry; each `[[constraints]]` entry accepts `points` and an optional `tag`. With `nested = true` (or automatically when a refinement `h_target < h0`), the CLI builds a coarse regional grid plus one nested patch per refinement with a gradient-limited halo, mirroring Python `EdgeFx`. `open_boundaries` entries may be raw point lists or tables with `points` and an optional `label`; labels are preserved in `fort.14`, `.gr3`, `.msh`, and `.mesh` outputs. `fv_optimize = true` runs `optimize_fv` after meshing (before/after optional elevation interpolation) while protecting boundary and constraint edges. Outputs are written to `<out-dir>/<name>.fort.14`, `<name>.gr3`, `<name>.2dm`, `<name>.msh`, `<name>_open.swan`, `<name>.mesh`, `<name>.node`+`<name>.ele`, `<name>_grd.dat`+`<name>_dep.dat`+`<name>_obc.dat`, and `<name>.obc`. Generated meshes are validated before writing; the command prints node/element counts, nested status, min/median angles, mean quality, >90° obtuse and >120° severely obtuse counts, `rx0`, and `cfl_dt`.
 
 ## Verification and benchmarks
 
 - `tests/test_third_party_readers.py` validates exports with independent readers rather than only self-round-trips:
   - CF/UGRID 1.0 `.nc` is parsed and topology-checked by `xugrid` (node/face/edge counts, connectivities, face areas, exterior boundary edges, CRS, depth/bathymetry signs) and by `uxarray` when installed.
   - Gmsh 2.2 `.msh` is read by `meshio` (points + bed elevation, triangle/line blocks, physical group ids and per-line boundary tags).
+  - MIKE 21 `.mesh` is opened by `mikeio.Mesh` and checked against independent node, element, and boundary-code assertions.
   - SMS `.2dm` is validated by a standalone strict parser in the test suite (`meshio` 5.3.5 does not implement an SMS 2DM reader): counts, 1-based indices, 2-manifold edges, authoritative bed elevation, and signed open-boundary nodestrings.
-  - ADCIRC `fort.14`, SCHISM `.gr3`, FVCOM (`_grd.dat`/`_dep.dat`/`_obc.dat`), MIKE 21 `.mesh`, Triangle `.node`/`.ele`, WW3 `.obc`, and SWAN boundary exports are checked against independent header/index/sign/boundary-tag assertions.
+  - ADCIRC `fort.14` (including mainland `IBTYPE = 0` and island `IBTYPE = 1`), SCHISM `.gr3`, FVCOM (`_grd.dat`/`_dep.dat`/`_obc.dat`), Triangle `.node`/`.ele`, WW3 `.obc`, and SWAN boundary exports are checked against independent header/index/sign/boundary-tag assertions.
 - `tests/test_v02_features.py` covers localized polygon/polyline refinement zones (target lengths and global gradient limits), tagged hard-constraint preservation and cleanup protection, and wide-domain true geodesic edge-length accuracy under projection scale-factor correction; Rust unit/`proptest` tests cover the same invariants.
 - `tests/test_v03_features.py` plus Rust unit/`proptest` and CLI integration tests cover nested patch gradient limits/determinism, auto-CRS refinement/constraint inputs, named open-boundary label round-trips across `fort.14`/`.gr3`/`.msh`/MIKE 21/UGRID, multi-tile `sample_raster` nodata fallbacks, FV quality diagnostics and constraint-safe `optimize_fv`, planar/geographic `clip`, self-contained `explore` HTML, and progress callbacks.
 - `tests/test_topobathy_fixes.py` covers DEMNAS sea-fill + coarse positive bathymetry blending, narrow island–mainland channel isolation, wet-node `z <= 0` clamping for `contour_level=0` vs positive preservation for `contour_level>0`, hybrid vector-coastline + topobathy domains, local fine `raster_windows`, and nested `EdgeFx` boundary resampling preserving locally resolved islands/channels when global `h0` is much coarser.

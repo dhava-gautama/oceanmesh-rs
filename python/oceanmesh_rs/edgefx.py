@@ -628,6 +628,14 @@ class EdgeFx:
                 float(self.min_cr),
                 float(self.max_cr),
             )
+            depth = np.maximum(-np.asarray(elev_grid.values(), dtype=np.float64), 1.0)
+            speed = np.sqrt(9.807 * depth) + np.sqrt(9.807 / depth)
+            floor = float(self.dt) * speed / float(self.max_cr)
+            lower = _core.SizeGrid(grid.x().tolist(), grid.y().tolist(), (-floor).tolist())
+            lower.limit_gradient(self.grade, int(limit))
+            values = np.maximum(np.asarray(grid.values(), dtype=np.float64), -lower.values())
+            grid = _core.SizeGrid(grid.x().tolist(), grid.y().tolist(), values.tolist())
+            iters += int(grid.limit_gradient(self.grade, int(limit)))
         return grid, local_base, elev_grid, components, iters, float(upper)
 
     def _build_patch_specs(

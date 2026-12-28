@@ -109,7 +109,7 @@ fn inpoly<'py>(
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let pts = read_points(&points)?;
     let domain = parse_polygons(polygons);
-    let out = geometry::inpoly(&pts, &domain, parallel);
+    let out = py.detach(|| geometry::inpoly(&pts, &domain, parallel));
     Ok(PyArray1::from_vec(py, out))
 }
 
@@ -123,7 +123,7 @@ fn dpoly<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let pts = read_points(&points)?;
     let domain = parse_polygons(polygons);
-    let out = geometry::dpoly(&pts, &domain, parallel);
+    let out = py.detach(|| geometry::dpoly(&pts, &domain, parallel));
     Ok(PyArray1::from_vec(py, out))
 }
 
@@ -145,7 +145,8 @@ fn limgrad_grid<'py>(
     } else {
         max_iter
     };
-    gradient::limgrad_grid(&xv, &yv, &mut hv, grade, limit).map_err(to_py)?;
+    py.detach(|| gradient::limgrad_grid(&xv, &yv, &mut hv, grade, limit))
+        .map_err(to_py)?;
     Ok(PyArray1::from_vec(py, hv))
 }
 
@@ -159,16 +160,25 @@ struct PySizeGrid {
 #[pymethods]
 impl PySizeGrid {
     #[new]
-    fn new(x: Vec<f64>, y: Vec<f64>, values: Vec<f64>) -> PyResult<Self> {
+    fn new(py: Python<'_>, x: Vec<f64>, y: Vec<f64>, values: Vec<f64>) -> PyResult<Self> {
         Ok(Self {
-            inner: SizeGrid::new(x, y, values).map_err(to_py)?,
+            inner: py.detach(|| SizeGrid::new(x, y, values)).map_err(to_py)?,
         })
     }
 
     #[staticmethod]
-    fn from_bounds(min_x: f64, min_y: f64, max_x: f64, max_y: f64, spacing: f64) -> PyResult<Self> {
+    fn from_bounds(
+        py: Python<'_>,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        spacing: f64,
+    ) -> PyResult<Self> {
         Ok(Self {
-            inner: SizeGrid::from_bounds(min_x, min_y, max_x, max_y, spacing).map_err(to_py)?,
+            inner: py
+                .detach(|| SizeGrid::from_bounds(min_x, min_y, max_x, max_y, spacing))
+                .map_err(to_py)?,
         })
     }
 
@@ -226,37 +236,42 @@ impl PySizeGrid {
             .zip(ys.iter())
             .map(|(&x, &y)| Point::new(x, y))
             .collect();
-        let out = self.inner.interpolate_many(&pts);
+        let out = py.detach(|| self.inner.interpolate_many(&pts));
         Ok(PyArray1::from_vec(py, out))
     }
 
-    fn sanitize(&mut self, fill: f64) {
-        self.inner.sanitize(fill);
+    fn sanitize(&mut self, py: Python<'_>, fill: f64) {
+        py.detach(|| self.inner.sanitize(fill));
     }
 
-    fn clamp_bounds(&mut self, lower: f64, upper: f64) {
-        self.inner.clamp_bounds(lower, upper);
+    fn clamp_bounds(&mut self, py: Python<'_>, lower: f64, upper: f64) {
+        py.detach(|| self.inner.clamp_bounds(lower, upper));
     }
 
     #[pyo3(signature = (grade, max_iter=0))]
-    fn limit_gradient(&mut self, grade: f64, max_iter: usize) -> PyResult<usize> {
+    fn limit_gradient(&mut self, py: Python<'_>, grade: f64, max_iter: usize) -> PyResult<usize> {
         let limit = if max_iter == 0 {
             (self.inner.len() * 40).max(100_000)
         } else {
             max_iter
         };
-        self.inner.limit_gradient(grade, limit).map_err(to_py)
+        py.detach(|| self.inner.limit_gradient(grade, limit))
+            .map_err(to_py)
     }
 
-    fn min_with(&self, other: &PySizeGrid) -> PyResult<Self> {
+    fn min_with(&self, py: Python<'_>, other: &PySizeGrid) -> PyResult<Self> {
         Ok(Self {
-            inner: self.inner.min_with(&other.inner).map_err(to_py)?,
+            inner: py
+                .detach(|| self.inner.min_with(&other.inner))
+                .map_err(to_py)?,
         })
     }
 
-    fn blend(&self, other: &PySizeGrid, weight: f64) -> PyResult<Self> {
+    fn blend(&self, py: Python<'_>, other: &PySizeGrid, weight: f64) -> PyResult<Self> {
         Ok(Self {
-            inner: self.inner.blend(&other.inner, weight).map_err(to_py)?,
+            inner: py
+                .detach(|| self.inner.blend(&other.inner, weight))
+                .map_err(to_py)?,
         })
     }
 
@@ -264,6 +279,7 @@ impl PySizeGrid {
     #[allow(clippy::too_many_arguments)]
     fn refinement_zone(
         &self,
+        py: Python<'_>,
         background: &PySizeGrid,
         polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
         h_target: f64,
@@ -272,61 +288,66 @@ impl PySizeGrid {
     ) -> PyResult<Self> {
         let domain = parse_polygons(polygons);
         let lines = parse_polylines(polylines.unwrap_or_default());
-        let inner = refinement_zone_size(
-            &self.inner,
-            &background.inner,
-            &domain.polygons,
-            &lines,
-            h_target,
-            buffer,
-        )
-        .map_err(to_py)?;
+        let inner = py
+            .detach(|| {
+                refinement_zone_size(
+                    &self.inner,
+                    &background.inner,
+                    &domain.polygons,
+                    &lines,
+                    h_target,
+                    buffer,
+                )
+            })
+            .map_err(to_py)?;
         Ok(Self { inner })
     }
 
-    fn combine_min(&self, others: Vec<PyRef<'_, PySizeGrid>>) -> PyResult<Self> {
-        let mut grids: Vec<&SizeGrid> = vec![&self.inner];
+    fn combine_min(&self, py: Python<'_>, others: Vec<PyRef<'_, PySizeGrid>>) -> PyResult<Self> {
+        let mut owned = vec![self.inner.clone()];
         for g in &others {
-            grids.push(&g.inner);
+            owned.push(g.inner.clone());
         }
+        let grids: Vec<&SizeGrid> = owned.iter().collect();
         Ok(Self {
-            inner: combine_min(&grids).map_err(to_py)?,
+            inner: py.detach(|| combine_min(&grids)).map_err(to_py)?,
         })
     }
 
     fn nest_inside(
         &self,
+        py: Python<'_>,
         nested: &PySizeGrid,
         polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
     ) -> PyResult<Self> {
         let domain = parse_polygons(polygons);
         Ok(Self {
-            inner: self
-                .inner
-                .nest_inside(&nested.inner, &domain)
+            inner: py
+                .detach(|| self.inner.nest_inside(&nested.inner, &domain))
                 .map_err(to_py)?,
         })
     }
 
-    fn stats(&self) -> (f64, f64, f64) {
-        self.inner.stats()
+    fn stats(&self, py: Python<'_>) -> (f64, f64, f64) {
+        py.detach(|| self.inner.stats())
     }
 
     fn limit_cfl(
         &mut self,
+        py: Python<'_>,
         elevation: &PySizeGrid,
         dt: f64,
         min_cr: f64,
         max_cr: f64,
     ) -> PyResult<()> {
-        self.inner
-            .limit_cfl(&elevation.inner, dt, min_cr, max_cr)
+        py.detach(|| self.inner.limit_cfl(&elevation.inner, dt, min_cr, max_cr))
             .map_err(to_py)
     }
 
     #[pyo3(signature = (polygons, h0, dis, max_el=None))]
     fn shoreline_distance(
         &self,
+        py: Python<'_>,
         polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
         h0: f64,
         dis: f64,
@@ -335,43 +356,52 @@ impl PySizeGrid {
         let domain = parse_polygons(polygons);
         let index = geometry::DomainIndex::new(domain);
         Ok(Self {
-            inner: shoreline_distance_size(&self.inner, &index, h0, dis, max_el).map_err(to_py)?,
+            inner: py
+                .detach(|| shoreline_distance_size(&self.inner, &index, h0, dis, max_el))
+                .map_err(to_py)?,
         })
     }
 
     #[pyo3(signature = (elevation, elements_per_wavelength, period=None))]
     fn wavelength(
         &self,
+        py: Python<'_>,
         elevation: &PySizeGrid,
         elements_per_wavelength: f64,
         period: Option<f64>,
     ) -> PyResult<Self> {
         Ok(Self {
-            inner: wavelength_size(
-                &self.inner,
-                &elevation.inner,
-                elements_per_wavelength,
-                period,
-            )
-            .map_err(to_py)?,
+            inner: py
+                .detach(|| {
+                    wavelength_size(
+                        &self.inner,
+                        &elevation.inner,
+                        elements_per_wavelength,
+                        period,
+                    )
+                })
+                .map_err(to_py)?,
         })
     }
 
     #[pyo3(signature = (elevation, slope_param, smooth_passes=0))]
     fn slope(
         &self,
+        py: Python<'_>,
         elevation: &PySizeGrid,
         slope_param: f64,
         smooth_passes: usize,
     ) -> PyResult<Self> {
         Ok(Self {
-            inner: slope_size(&self.inner, &elevation.inner, slope_param, smooth_passes)
+            inner: py
+                .detach(|| slope_size(&self.inner, &elevation.inner, slope_param, smooth_passes))
                 .map_err(to_py)?,
         })
     }
 
     fn feature_size(
         &self,
+        py: Python<'_>,
         polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
         h0: f64,
         fs: f64,
@@ -380,12 +410,15 @@ impl PySizeGrid {
         let domain = parse_polygons(polygons);
         let index = geometry::DomainIndex::new(domain);
         Ok(Self {
-            inner: core_feature_size(&self.inner, &index, h0, fs, grade).map_err(to_py)?,
+            inner: py
+                .detach(|| core_feature_size(&self.inner, &index, h0, fs, grade))
+                .map_err(to_py)?,
         })
     }
 
     fn channel(
         &self,
+        py: Python<'_>,
         elevation: &PySizeGrid,
         polylines: Vec<Vec<f64>>,
         ch: f64,
@@ -394,7 +427,10 @@ impl PySizeGrid {
     ) -> PyResult<Self> {
         let lines = parse_polylines(polylines);
         Ok(Self {
-            inner: channel_size(&self.inner, &elevation.inner, &lines, ch, min_el_ch, buffer)
+            inner: py
+                .detach(|| {
+                    channel_size(&self.inner, &elevation.inner, &lines, ch, min_el_ch, buffer)
+                })
                 .map_err(to_py)?,
         })
     }
@@ -410,9 +446,16 @@ struct PyNestedSizeGrid {
 #[pymethods]
 impl PyNestedSizeGrid {
     #[new]
-    fn new(base: &PySizeGrid, patches: Vec<PyRef<'_, PySizeGrid>>) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        base: &PySizeGrid,
+        patches: Vec<PyRef<'_, PySizeGrid>>,
+    ) -> PyResult<Self> {
         let patch_grids = patches.iter().map(|p| p.inner.clone()).collect();
-        let inner = NestedSizeGrid::new(base.inner.clone(), patch_grids).map_err(to_py)?;
+        let base = base.inner.clone();
+        let inner = py
+            .detach(|| NestedSizeGrid::new(base, patch_grids))
+            .map_err(to_py)?;
         Ok(Self { inner })
     }
 
@@ -448,24 +491,23 @@ impl PyNestedSizeGrid {
             .zip(ys.iter())
             .map(|(&x, &y)| Point::new(x, y))
             .collect();
-        let out: Vec<f64> = pts.iter().map(|&p| self.inner.interpolate(p)).collect();
+        let out: Vec<f64> = py.detach(|| pts.iter().map(|&p| self.inner.interpolate(p)).collect());
         Ok(PyArray1::from_vec(py, out))
     }
 
     #[pyo3(signature = (grade, max_iter=0))]
-    fn synchronize(&mut self, grade: f64, max_iter: usize) -> PyResult<usize> {
+    fn synchronize(&mut self, py: Python<'_>, grade: f64, max_iter: usize) -> PyResult<usize> {
         let limit = if max_iter == 0 {
             (self.inner.base.len() + self.inner.patches.iter().map(|p| p.len()).sum::<usize>()) * 40
         } else {
             max_iter
         };
-        self.inner
-            .synchronize_gradient(grade, limit.max(100_000))
+        py.detach(|| self.inner.synchronize_gradient(grade, limit.max(100_000)))
             .map_err(to_py)
     }
 
-    fn stats(&self) -> (f64, f64, f64) {
-        self.inner.stats()
+    fn stats(&self, py: Python<'_>) -> (f64, f64, f64) {
+        py.detach(|| self.inner.stats())
     }
 }
 
@@ -513,61 +555,81 @@ impl PyMesh {
 
     #[staticmethod]
     #[pyo3(signature = (path, format=None))]
-    fn read(path: &str, format: Option<&str>) -> PyResult<Self> {
+    fn read(py: Python<'_>, path: &str, format: Option<&str>) -> PyResult<Self> {
         let fmt = match format {
             Some(f) => Some(MeshFormat::from_str(f).map_err(to_py)?),
             None => None,
         };
-        let mesh = io::read_mesh(Path::new(path), fmt).map_err(to_py)?;
+        let mesh = py
+            .detach(|| io::read_mesh(Path::new(path), fmt))
+            .map_err(to_py)?;
         Ok(Self { inner: mesh })
     }
 
     #[pyo3(signature = (path, format=None))]
-    fn write(&self, path: &str, format: Option<&str>) -> PyResult<()> {
+    fn write(&self, py: Python<'_>, path: &str, format: Option<&str>) -> PyResult<()> {
         let fmt = match format {
             Some(f) => MeshFormat::from_str(f).map_err(to_py)?,
             None => MeshFormat::infer(Path::new(path)).map_err(to_py)?,
         };
-        io::write_mesh(Path::new(path), fmt, &self.inner).map_err(to_py)
+        py.detach(|| io::write_mesh(Path::new(path), fmt, &self.inner))
+            .map_err(to_py)
     }
 
-    fn write_fort14(&self, path: &str) -> PyResult<()> {
-        io::write_mesh(Path::new(path), MeshFormat::Fort14, &self.inner).map_err(to_py)
+    fn write_fort14(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| io::write_mesh(Path::new(path), MeshFormat::Fort14, &self.inner))
+            .map_err(to_py)
     }
 
-    fn write_gr3(&self, path: &str) -> PyResult<()> {
-        io::write_mesh(Path::new(path), MeshFormat::Gr3, &self.inner).map_err(to_py)
+    fn write_gr3(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| io::write_mesh(Path::new(path), MeshFormat::Gr3, &self.inner))
+            .map_err(to_py)
     }
 
-    fn write_2dm(&self, path: &str) -> PyResult<()> {
-        io::write_mesh(Path::new(path), MeshFormat::TwoDm, &self.inner).map_err(to_py)
+    fn write_2dm(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| io::write_mesh(Path::new(path), MeshFormat::TwoDm, &self.inner))
+            .map_err(to_py)
     }
 
-    fn write_msh(&self, path: &str) -> PyResult<()> {
-        io::write_mesh(Path::new(path), MeshFormat::Gmsh, &self.inner).map_err(to_py)
+    fn write_msh(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| io::write_mesh(Path::new(path), MeshFormat::Gmsh, &self.inner))
+            .map_err(to_py)
     }
 
-    fn write_swan_boundary(&self, path: &str) -> PyResult<()> {
-        io::write_mesh(Path::new(path), MeshFormat::Swan, &self.inner).map_err(to_py)
-    }
-
-    #[pyo3(signature = (prefix, positive_down=true))]
-    fn write_fvcom(&self, prefix: &str, positive_down: bool) -> PyResult<()> {
-        fvcom::write_with_sign(Path::new(prefix), &self.inner, positive_down).map_err(to_py)
-    }
-
-    #[pyo3(signature = (path, positive_down=false))]
-    fn write_mike21(&self, path: &str, positive_down: bool) -> PyResult<()> {
-        mike21::write_with_sign(Path::new(path), &self.inner, positive_down).map_err(to_py)
+    fn write_swan_boundary(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| io::write_mesh(Path::new(path), MeshFormat::Swan, &self.inner))
+            .map_err(to_py)
     }
 
     #[pyo3(signature = (prefix, positive_down=true))]
-    fn write_triangle(&self, prefix: &str, positive_down: bool) -> PyResult<()> {
-        triangle::write_with_sign(Path::new(prefix), &self.inner, positive_down).map_err(to_py)
+    fn write_fvcom(&self, py: Python<'_>, prefix: &str, positive_down: bool) -> PyResult<()> {
+        py.detach(|| fvcom::write_with_sign(Path::new(prefix), &self.inner, positive_down))
+            .map_err(to_py)
     }
 
-    fn write_ww3_obc(&self, path: &str) -> PyResult<()> {
-        ww3::write(Path::new(path), &self.inner).map_err(to_py)
+    #[pyo3(signature = (path, positive_down=false, projection="NON-UTM"))]
+    fn write_mike21(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        positive_down: bool,
+        projection: &str,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            mike21::write_with_projection(Path::new(path), &self.inner, positive_down, projection)
+        })
+        .map_err(to_py)
+    }
+
+    #[pyo3(signature = (prefix, positive_down=true))]
+    fn write_triangle(&self, py: Python<'_>, prefix: &str, positive_down: bool) -> PyResult<()> {
+        py.detach(|| triangle::write_with_sign(Path::new(prefix), &self.inner, positive_down))
+            .map_err(to_py)
+    }
+
+    fn write_ww3_obc(&self, py: Python<'_>, path: &str) -> PyResult<()> {
+        py.detach(|| ww3::write(Path::new(path), &self.inner))
+            .map_err(to_py)
     }
 
     fn copy(&self) -> Self {
@@ -699,6 +761,7 @@ impl PyMesh {
     #[pyo3(signature = (smoothing_iterations=8, fix_low_valence=true, flip_slivers=true))]
     fn cleanup(
         &mut self,
+        py: Python<'_>,
         smoothing_iterations: usize,
         fix_low_valence: bool,
         flip_slivers: bool,
@@ -709,7 +772,7 @@ impl PyMesh {
             flip_slivers,
             ..CleanupParams::default()
         };
-        let r = self.inner.cleanup(&params);
+        let r = py.detach(|| self.inner.cleanup(&params));
         (
             r.removed_degenerate,
             r.merged_vertices,
@@ -719,12 +782,12 @@ impl PyMesh {
         )
     }
 
-    fn interpolate_bathymetry(&mut self, elevation: &PySizeGrid, fill: f64) {
-        self.inner.interpolate_bathymetry(&elevation.inner, fill);
+    fn interpolate_bathymetry(&mut self, py: Python<'_>, elevation: &PySizeGrid, fill: f64) {
+        py.detach(|| self.inner.interpolate_bathymetry(&elevation.inner, fill));
     }
 
-    fn validate(&self) -> (bool, Vec<String>, usize, usize, usize) {
-        let r = self.inner.validate();
+    fn validate(&self, py: Python<'_>) -> (bool, Vec<String>, usize, usize, usize) {
+        let r = py.detach(|| self.inner.validate());
         (
             r.is_valid(),
             r.errors,
@@ -736,7 +799,7 @@ impl PyMesh {
 
     #[pyo3(signature = (dt=None))]
     fn quality<'py>(&self, py: Python<'py>, dt: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
-        let q = self.inner.quality(dt);
+        let q = py.detach(|| self.inner.quality(dt));
         let dict = PyDict::new(py);
         dict.set_item("n_nodes", q.n_nodes)?;
         dict.set_item("n_elements", q.n_elements)?;
@@ -761,6 +824,8 @@ impl PyMesh {
         dict.set_item("cfl_dt", q.cfl_dt)?;
         dict.set_item("obtuse_count", q.obtuse_count)?;
         dict.set_item("obtuse_fraction", q.obtuse_fraction)?;
+        dict.set_item("severely_obtuse_count", q.severely_obtuse_count)?;
+        dict.set_item("severely_obtuse_fraction", q.severely_obtuse_fraction)?;
         dict.set_item("fv_orthogonality_mean_deg", q.fv_orthogonality_mean_deg)?;
         dict.set_item("fv_orthogonality_max_deg", q.fv_orthogonality_max_deg)?;
         dict.set_item("fv_circumcenter_offset_mean", q.fv_circumcenter_offset_mean)?;
@@ -795,7 +860,7 @@ impl PyMesh {
             flip_obtuse,
             smooth_interior,
         };
-        let r = self.inner.optimize_fv(&params);
+        let r = py.detach(|| self.inner.optimize_fv(&params));
         let dict = PyDict::new(py);
         dict.set_item("iterations", r.iterations)?;
         dict.set_item("flips", r.flips)?;
@@ -820,9 +885,15 @@ impl PyMesh {
         Ok(dict)
     }
 
-    fn clip_to_domain(&self, polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>) -> PyResult<Self> {
+    fn clip_to_domain(
+        &self,
+        py: Python<'_>,
+        polygons: Vec<(Vec<f64>, Vec<Vec<f64>>)>,
+    ) -> PyResult<Self> {
         let domain = parse_polygons(polygons);
-        let clipped = self.inner.clip_to_domain(&domain).map_err(to_py)?;
+        let clipped = py
+            .detach(|| self.inner.clip_to_domain(&domain))
+            .map_err(to_py)?;
         Ok(Self { inner: clipped })
     }
 
@@ -834,9 +905,11 @@ impl PyMesh {
         max_iter: usize,
         preserve_boundary: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let report = self
-            .inner
-            .smooth_bathymetry_with_boundary(max_rx0, max_iter, preserve_boundary)
+        let report = py
+            .detach(|| {
+                self.inner
+                    .smooth_bathymetry_with_boundary(max_rx0, max_iter, preserve_boundary)
+            })
             .map_err(to_py)?;
         let dict = PyDict::new(py);
         dict.set_item("iterations", report.iterations)?;
@@ -921,17 +994,17 @@ fn generate_mesh(
         open_boundary_labels: open_boundary_labels.unwrap_or_default(),
         ..MeshGenParams::default()
     };
-    enum SizeSource<'py> {
-        Grid(PyRef<'py, PySizeGrid>),
-        Nested(PyRef<'py, PyNestedSizeGrid>),
+    enum SizeSource {
+        Grid(SizeGrid),
+        Nested(NestedSizeGrid),
     }
     let size_source = match size {
         None => None,
         Some(obj) => {
             if let Ok(grid) = obj.extract::<PyRef<PySizeGrid>>() {
-                Some(SizeSource::Grid(grid))
+                Some(SizeSource::Grid(grid.inner.clone()))
             } else if let Ok(nested) = obj.extract::<PyRef<PyNestedSizeGrid>>() {
-                Some(SizeSource::Nested(nested))
+                Some(SizeSource::Nested(nested.inner.clone()))
             } else {
                 return Err(PyValueError::new_err(
                     "size must be a SizeGrid or NestedSizeGrid instance",
@@ -940,39 +1013,42 @@ fn generate_mesh(
         }
     };
     let constant_fn = h.map(|constant| move |_p: Point| constant);
-    let base: &dyn SizeFn = match (&size_source, &constant_fn) {
-        (Some(SizeSource::Grid(grid)), _) => &grid.inner,
-        (Some(SizeSource::Nested(nested)), _) => &nested.inner,
-        (None, Some(f)) => f,
-        (None, None) => {
-            return Err(PyValueError::new_err(
-                "generate_mesh requires either a SizeGrid, NestedSizeGrid, or a constant h",
-            ))
-        }
-    };
-    let scaled = scale.as_ref().map(|s| ScaledSize {
-        base,
-        scale: &s.inner,
-    });
-    let effective: &dyn SizeFn = match &scaled {
-        Some(s) => s,
-        None => base,
-    };
-    let mut progress_error: Option<PyErr> = None;
-    let mesh = {
+    if size_source.is_none() && constant_fn.is_none() {
+        return Err(PyValueError::new_err(
+            "generate_mesh requires either a SizeGrid, NestedSizeGrid, or a constant h",
+        ));
+    }
+    let scale = scale.map(|s| s.inner.clone());
+    let (mesh, progress_error) = py.detach(move || {
+        let base: &dyn SizeFn = match (&size_source, &constant_fn) {
+            (Some(SizeSource::Grid(grid)), _) => grid,
+            (Some(SizeSource::Nested(nested)), _) => nested,
+            (None, Some(f)) => f,
+            (None, None) => unreachable!(),
+        };
+        let scaled = scale.as_ref().map(|s| ScaledSize { base, scale: s });
+        let effective: &dyn SizeFn = match &scaled {
+            Some(s) => s,
+            None => base,
+        };
+        let mut progress_error: Option<PyErr> = None;
         let mut callback = |event: &MeshProgress| {
             if progress_error.is_some() {
                 return;
             }
             if let Some(cb) = progress.as_ref() {
-                let dict = PyDict::new(py);
-                let _ = dict.set_item("stage", event.stage);
-                let _ = dict.set_item("iteration", event.iteration);
-                let _ = dict.set_item("max_iterations", event.max_iterations);
-                let _ = dict.set_item("displacement", event.displacement);
-                let _ = dict.set_item("nodes", event.nodes);
-                let _ = dict.set_item("elements", event.elements);
-                if let Err(err) = cb.call1(py, (dict,)) {
+                let result = Python::attach(|py| {
+                    let dict = PyDict::new(py);
+                    dict.set_item("stage", event.stage)?;
+                    dict.set_item("iteration", event.iteration)?;
+                    dict.set_item("max_iterations", event.max_iterations)?;
+                    dict.set_item("displacement", event.displacement)?;
+                    dict.set_item("nodes", event.nodes)?;
+                    dict.set_item("elements", event.elements)?;
+                    cb.call1(py, (dict,))?;
+                    Ok::<(), PyErr>(())
+                });
+                if let Err(err) = result {
                     progress_error = Some(err);
                 }
             }
@@ -982,20 +1058,22 @@ fn generate_mesh(
         } else {
             None
         };
-        core_generate_mesh_progress(
+        let result = core_generate_mesh_progress(
             &domain,
             &open,
             &constraint_lines,
             effective,
             &params,
             progress_cb,
-        )
-        .map_err(to_py)?
-    };
+        );
+        (result, progress_error)
+    });
     if let Some(err) = progress_error {
         return Err(err);
     }
-    Ok(PyMesh { inner: mesh })
+    Ok(PyMesh {
+        inner: mesh.map_err(to_py)?,
+    })
 }
 
 #[pymodule]

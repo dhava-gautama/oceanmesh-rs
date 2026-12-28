@@ -67,17 +67,25 @@ pub fn format_fvcom(mesh: &Mesh, positive_down: bool) -> Result<(String, String,
     let mut grd = String::new();
     let _ = writeln!(grd, "Node Number = {}", mesh.nodes.len());
     let _ = writeln!(grd, "Cell Number = {}", mesh.elements.len());
-    for (i, p) in mesh.nodes.iter().enumerate() {
-        let _ = writeln!(grd, "{} {} {}", i + 1, fmt_f64(p.x), fmt_f64(p.y));
-    }
     for (i, tri) in mesh.elements.iter().enumerate() {
         let _ = writeln!(
             grd,
-            "{} {} {} {}",
+            "{} {} {} {} 1",
             i + 1,
             tri[0] + 1,
             tri[1] + 1,
             tri[2] + 1
+        );
+    }
+    for (i, (p, &z)) in mesh.nodes.iter().zip(&mesh.z).enumerate() {
+        let depth = if positive_down { -z } else { z };
+        let _ = writeln!(
+            grd,
+            "{} {} {} {}",
+            i + 1,
+            fmt_f64(p.x),
+            fmt_f64(p.y),
+            fmt_f64(depth)
         );
     }
 
@@ -143,43 +151,43 @@ pub fn read(path: &Path) -> Result<Mesh> {
     let ne = usize::try_from(n_cells)
         .map_err(|_| MeshError::Parse("negative FVCOM cell count".into()))?;
 
-    let mut nodes: Vec<Point> = Vec::with_capacity(np);
-    let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
     let mut cursor = c_idx + 1;
+    let mut raw_elements: Vec<[i64; 3]> = Vec::with_capacity(ne);
+    while raw_elements.len() < ne {
+        let (idx, line) = next_nonempty(&lines, cursor)
+            .ok_or_else(|| MeshError::Parse("unexpected end of FVCOM cell list".into()))?;
+        cursor = idx + 1;
+        let t: Vec<&str> = strip_inline_comment(line).split_whitespace().collect();
+        if t.len() != 5 || parse_i64(t[0], "FVCOM cell id")? != (raw_elements.len() + 1) as i64 {
+            return Err(MeshError::Parse(format!("bad FVCOM cell line '{line}'")));
+        }
+        parse_i64(t[4], "FVCOM material")?;
+        raw_elements.push([
+            parse_i64(t[1], "FVCOM cell n1")?,
+            parse_i64(t[2], "FVCOM cell n2")?,
+            parse_i64(t[3], "FVCOM cell n3")?,
+        ]);
+    }
+    let mut nodes: Vec<Point> = Vec::with_capacity(np);
+    let mut z = Vec::with_capacity(np);
+    let mut id_map: BTreeMap<i64, usize> = BTreeMap::new();
     while nodes.len() < np {
         let (idx, line) = next_nonempty(&lines, cursor)
             .ok_or_else(|| MeshError::Parse("unexpected end of FVCOM node list".into()))?;
         cursor = idx + 1;
-        let tokens: Vec<&str> = strip_inline_comment(line).split_whitespace().collect();
-        if tokens.len() < 3 {
+        let t: Vec<&str> = strip_inline_comment(line).split_whitespace().collect();
+        if t.len() != 4 {
             return Err(MeshError::Parse(format!("bad FVCOM node line '{line}'")));
         }
-        let id = parse_i64(tokens[0], "FVCOM node id")?;
-        let x = parse_f64(tokens[1], "FVCOM node x")?;
-        let y = parse_f64(tokens[2], "FVCOM node y")?;
+        let id = parse_i64(t[0], "FVCOM node id")?;
         if id_map.insert(id, nodes.len()).is_some() {
             return Err(MeshError::Parse(format!("duplicate FVCOM node id {id}")));
         }
-        nodes.push(Point::new(x, y));
-    }
-
-    let mut raw_elements: Vec<(i64, [i64; 3])> = Vec::with_capacity(ne);
-    while raw_elements.len() < ne {
-        let (idx, line) = next_nonempty(&lines, cursor)
-            .ok_or_else(|| MeshError::Parse("unexpected end of FVCOM element list".into()))?;
-        cursor = idx + 1;
-        let tokens: Vec<&str> = strip_inline_comment(line).split_whitespace().collect();
-        if tokens.len() < 4 {
-            return Err(MeshError::Parse(format!("bad FVCOM cell line '{line}'")));
-        }
-        raw_elements.push((
-            parse_i64(tokens[0], "FVCOM cell id")?,
-            [
-                parse_i64(tokens[1], "FVCOM cell node 1")?,
-                parse_i64(tokens[2], "FVCOM cell node 2")?,
-                parse_i64(tokens[3], "FVCOM cell node 3")?,
-            ],
+        nodes.push(Point::new(
+            parse_f64(t[1], "FVCOM x")?,
+            parse_f64(t[2], "FVCOM y")?,
         ));
+        z.push(-parse_f64(t[3], "FVCOM depth")?);
     }
     let map_node = |ext: i64| -> Result<u32> {
         id_map
@@ -188,11 +196,10 @@ pub fn read(path: &Path) -> Result<Mesh> {
             .ok_or_else(|| MeshError::Parse(format!("FVCOM grid references unknown node {ext}")))
     };
     let mut elements = Vec::with_capacity(ne);
-    for (_, tri) in raw_elements {
+    for tri in raw_elements {
         elements.push([map_node(tri[0])?, map_node(tri[1])?, map_node(tri[2])?]);
     }
 
-    let mut z = vec![0.0; np];
     if dep_path.exists() {
         let dep_text = read_text(&dep_path)?;
         let dep_lines: Vec<&str> = dep_text.lines().collect();
@@ -294,7 +301,8 @@ mod tests {
         let mesh = sample_mesh();
         let (grd, dep, obc) = format_fvcom(&mesh, true).unwrap();
         assert!(grd.starts_with("Node Number = 4\nCell Number = 2\n"));
-        assert!(grd.contains("\n1 1 2 3\n"));
+        assert!(grd.contains("\n1 1 2 3 1\n"));
+        assert!(grd.contains("\n1 0 0 5\n"));
         assert!(dep.starts_with("Node Number = 4\n"));
         assert!(dep.contains("\n0 0 5\n"));
         assert!(dep.contains("\n1 1 15\n"));

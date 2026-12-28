@@ -108,6 +108,13 @@ fn run() -> Result<ExitCode, MeshError> {
             println!("mean_quality: {:.4}", q.mean_quality);
             println!("min_quality: {:.4}", q.min_quality);
             println!("max_aspect_ratio: {:.4}", q.max_aspect_ratio);
+            println!("obtuse_count: {}", q.obtuse_count);
+            println!("obtuse_fraction: {:.6}", q.obtuse_fraction);
+            println!("severely_obtuse_count: {}", q.severely_obtuse_count);
+            println!(
+                "severely_obtuse_fraction: {:.6}",
+                q.severely_obtuse_fraction
+            );
             println!("rx0: {:.6}", q.rx0);
             println!("cfl_dt_s: {:.6}", q.cfl_dt);
             Ok(ExitCode::SUCCESS)

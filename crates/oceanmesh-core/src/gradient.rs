@@ -248,61 +248,84 @@ pub fn limgrad_grid_pinned(
     let dx: Vec<f64> = (0..nx - 1).map(|i| x[i + 1] - x[i]).collect();
     let dy: Vec<f64> = (0..ny - 1).map(|j| y[j + 1] - y[j]).collect();
     let n = nx * ny;
-    let mut queue: VecDeque<usize> = (0..n).collect();
-    let mut in_queue = vec![true; n];
+    let neighbors = |idx: usize| {
+        let ix = idx % nx;
+        let iy = idx / nx;
+        let mut out = Vec::with_capacity(4);
+        if ix > 0 {
+            out.push((idx - 1, dx[ix - 1]));
+        }
+        if ix + 1 < nx {
+            out.push((idx + 1, dx[ix]));
+        }
+        if iy > 0 {
+            out.push((idx - nx, dy[iy - 1]));
+        }
+        if iy + 1 < ny {
+            out.push((idx + nx, dy[iy]));
+        }
+        out
+    };
+    // Each pinned node imposes a lower cone h(v) >= h(pin) - g * distance.
+    // Propagate those cones before the ordinary lowering pass.
+    let mut lower = vec![f64::NEG_INFINITY; n];
+    let mut queue = VecDeque::new();
+    let mut queued = vec![false; n];
+    for idx in 0..n {
+        if pinned[idx] {
+            lower[idx] = h[idx];
+            queue.push_back(idx);
+            queued[idx] = true;
+        }
+    }
     let mut pops = 0usize;
-
     while let Some(idx) = queue.pop_front() {
-        in_queue[idx] = false;
+        queued[idx] = false;
         pops += 1;
         if pops > max_iter {
             return Err(MeshError::GradientNotConverged(max_iter));
         }
-        let ix = idx % nx;
-        let iy = idx / nx;
-        let mut changed_self = false;
-        let mut relax = |neighbor: usize, len: f64, h: &mut [f64], queue: &mut VecDeque<usize>| {
-            let limit = grade * len;
-            let tol = 1.0e-13 * h[idx].abs().max(h[neighbor].abs()).max(1.0);
-            if h[idx] > h[neighbor] + limit + tol {
-                if !pinned[idx] {
-                    h[idx] = h[neighbor] + limit;
-                    changed_self = true;
-                } else if !pinned[neighbor] {
-                    h[neighbor] = h[idx] - limit;
-                    if !in_queue[neighbor] {
-                        in_queue[neighbor] = true;
-                        queue.push_back(neighbor);
-                    }
+        for (neighbor, len) in neighbors(idx) {
+            let candidate = lower[idx] - grade * len;
+            let tol = 1.0e-13 * candidate.abs().max(1.0);
+            if pinned[neighbor] {
+                if candidate > h[neighbor] + tol {
+                    return Err(MeshError::InvalidInput(
+                        "pinned boundary values violate gradient grade".into(),
+                    ));
                 }
-            } else if h[neighbor] > h[idx] + limit + tol {
-                if !pinned[neighbor] {
-                    h[neighbor] = h[idx] + limit;
-                    if !in_queue[neighbor] {
-                        in_queue[neighbor] = true;
-                        queue.push_back(neighbor);
-                    }
-                } else if !pinned[idx] {
-                    h[idx] = h[neighbor] - limit;
-                    changed_self = true;
+            } else if candidate > lower[neighbor] + tol {
+                lower[neighbor] = candidate;
+                if !queued[neighbor] {
+                    queued[neighbor] = true;
+                    queue.push_back(neighbor);
                 }
             }
-        };
-        if ix > 0 {
-            relax(idx - 1, dx[ix - 1], h, &mut queue);
         }
-        if ix + 1 < nx {
-            relax(idx + 1, dx[ix], h, &mut queue);
+    }
+    for idx in 0..n {
+        if !pinned[idx] {
+            h[idx] = h[idx].max(lower[idx]);
         }
-        if iy > 0 {
-            relax(idx - nx, dy[iy - 1], h, &mut queue);
+    }
+    queue = (0..n).collect();
+    queued.fill(true);
+    while let Some(idx) = queue.pop_front() {
+        queued[idx] = false;
+        pops += 1;
+        if pops > max_iter {
+            return Err(MeshError::GradientNotConverged(max_iter));
         }
-        if iy + 1 < ny {
-            relax(idx + nx, dy[iy], h, &mut queue);
-        }
-        if changed_self && !in_queue[idx] {
-            in_queue[idx] = true;
-            queue.push_back(idx);
+        for (neighbor, len) in neighbors(idx) {
+            let limit = grade * len;
+            let tol = 1.0e-13 * h[idx].abs().max(h[neighbor].abs()).max(1.0);
+            if !pinned[neighbor] && h[neighbor] > h[idx] + limit + tol {
+                h[neighbor] = h[idx] + limit;
+                if !queued[neighbor] {
+                    queued[neighbor] = true;
+                    queue.push_back(neighbor);
+                }
+            }
         }
     }
     Ok(pops)
@@ -416,6 +439,38 @@ mod tests {
             }
         }
         assert!((h[5] - 1.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pinned_steep_patch_converges_monotonically() {
+        let coords = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let mut h = vec![100.0; 25];
+        let mut pinned = vec![false; 25];
+        for iy in 0..5 {
+            for ix in 0..5 {
+                if ix == 0 || iy == 0 || ix == 4 || iy == 4 {
+                    pinned[iy * 5 + ix] = true;
+                    h[iy * 5 + ix] = 10.0;
+                }
+            }
+        }
+        h[12] = 0.0;
+        limgrad_grid_pinned(&coords, &coords, &mut h, 1.0, 1000, &pinned).unwrap();
+        assert_eq!(h[12], 8.0);
+        for iy in 0..5 {
+            for ix in 0..5 {
+                let i = iy * 5 + ix;
+                if pinned[i] {
+                    assert_eq!(h[i], 10.0);
+                }
+                if ix < 4 {
+                    assert!((h[i] - h[i + 1]).abs() <= 1.0 + 1e-12);
+                }
+                if iy < 4 {
+                    assert!((h[i] - h[i + 5]).abs() <= 1.0 + 1e-12);
+                }
+            }
+        }
     }
 
     #[test]

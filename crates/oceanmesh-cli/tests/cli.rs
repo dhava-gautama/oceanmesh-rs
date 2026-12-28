@@ -261,9 +261,7 @@ fn convert_and_generate_new_ascii_model_formats() {
     assert_eq!(mike.elements, base_mesh.elements);
     assert!(mike.validate().is_valid());
     let mike_text = fs::read_to_string(out.join("annulus.mesh")).unwrap();
-    assert!(mike_text.contains("[MESH]"));
-    assert!(mike_text.contains("\n1 2 "));
-    assert!(mike_text.contains("\n1 1 "));
+    assert!(mike_text.starts_with("100079 1000 "));
 
     let tri = read_mesh(&out.join("annulus.node"), None).unwrap();
     assert_eq!(tri.nodes, base_mesh.nodes);
@@ -480,7 +478,10 @@ fn generate_supports_v03_nested_named_boundaries_and_fv() {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("nested=true"), "{stdout}");
-        assert!(stdout.contains("obtuse="), "{stdout}");
+        assert!(stdout.contains("obtuse_count="), "{stdout}");
+        assert!(stdout.contains("obtuse_fraction="), "{stdout}");
+        assert!(stdout.contains("severely_obtuse_count="), "{stdout}");
+        assert!(stdout.contains("severely_obtuse_fraction="), "{stdout}");
         assert!(stdout.contains("rx0="), "{stdout}");
         assert!(stdout.contains("cfl_dt="), "{stdout}");
         for name in ["v03.fort.14", "v03.gr3", "v03.msh", "v03.mesh"] {
@@ -510,8 +511,15 @@ fn generate_supports_v03_nested_named_boundaries_and_fv() {
             .iter()
             .filter_map(|ns| ns.label.as_deref())
             .collect();
-        assert!(labels.contains(&"south_inlet"), "{file}: {labels:?}");
-        assert!(labels.contains(&"east_open"), "{file}: {labels:?}");
+        if fmt != MeshFormat::Mike21 {
+            assert!(labels.contains(&"south_inlet"), "{file}: {labels:?}");
+            assert!(labels.contains(&"east_open"), "{file}: {labels:?}");
+        } else {
+            assert!(mesh
+                .nodestrings
+                .iter()
+                .any(|ns| ns.tag == oceanmesh_core::mesh::BoundaryTag::Open));
+        }
     }
     let fort14 = read_mesh(&out_a.join("v03.fort.14"), Some(MeshFormat::Fort14)).unwrap();
     let on_breakwater: Vec<u32> = (0..fort14.nodes.len())
